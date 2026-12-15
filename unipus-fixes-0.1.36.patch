@@ -1,0 +1,863 @@
+--- .bak-0.1.35.js	2026-12-15 15:38:31.869247400 +0800
++++ unipus-ai-helper.patched.user.js	2026-12-15 15:39:05.423596900 +0800
+@@ -1,12 +1,12 @@
+ // ==UserScript==
+ // @name         UnipusAI-Helper (U校园 AI 版全功能助手)
+ // @namespace    https://github.com/YSJohnson/UnipusAI-Helper
+-  // @version      0.1.35
++  // @version      0.1.36
+ // @description  轻量级 U 校园 AI 版油猴/脚本猫自动化学习助手：支持双代播放器(course-v2/v3)、官方答案接口、OpenAI 兼容大模型、全题型自动作答、虚拟麦克风口语注入、目标正确率控分与磨砂悬浮工作台。
+ // @author       YSJohnson
+ // @license      AGPL-3.0-or-later
+-// @homepageURL  https://github.com/YSJohnson/UnipusAI-Helper
+-// @supportURL   https://github.com/YSJohnson/UnipusAI-Helper/issues
++// @homepageURL  https://github.com/zywwzy1221/UnipusAI-Helper
++// @supportURL   https://github.com/zywwzy1221/UnipusAI-Helper/issues
+ // @match        https://ucloud.unipus.cn/*
+ // @match        https://ucontent.unipus.cn/*
+ // @match        https://uai.unipus.cn/*
+@@ -2794,6 +2794,7 @@
+         const code = Number(result.code);
+         if (result.code !== void 0 && Number.isFinite(code)) {
+           const okCode = code === 0 || code === 200 && result.success !== false;
++          if (code === 600001 || code === 600002) state.rateLimitCode = code;
+           state.gradingPending = false;
+           state.submitSucceeded = okCode;
+           state.lastError = okCode ? "" : `提交失败（${code}）：${String(result.msg ?? result.message ?? "平台拒绝提交").slice(0, 160)}`;
+@@ -2834,6 +2835,7 @@
+       gradingPending: false,
+       submitSucceeded: false,
+       lastError: "",
++      rateLimitCode: void 0,
+       reset() {
+         generation += 1;
+         state.reqCount = 0;
+@@ -2841,6 +2843,7 @@
+         state.gradingPending = false;
+         state.submitSucceeded = false;
+         state.lastError = "";
++        state.rateLimitCode = void 0;
+       }
+     };
+     page.__unipusSubmitMonitor = state;
+@@ -4441,6 +4444,7 @@
+     if (items.length === 0) return false;
+     const first6 = asRecordItem(items[0]);
+     if (first6.vocab || first6.role_play) return true;
++    if (question?.speaking_intent) return question.speaking_intent === "read";
+     const groupType = String(first6.group_type ?? "").trim();
+     if (groupType === "vocabulary_group") return true;
+     if (groupType === "oral_personal_state_group") {
+@@ -4839,18 +4843,13 @@
+     }
+     return port === null ? `https://${hostNorm}` : `https://${hostNorm}:${port}`;
+   }
+-  function reprString(value) {
+-    return `'${value.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
+-  }
+   function decryptAnswers(data, k) {
+     if (typeof data !== "string" || !data.startsWith(CIPHER_PREFIX)) {
+       throw new AnswerApiError("答案密文格式不正确（缺少 unipus. 前缀）");
+     }
+     const key = utf8Encode(KEY_PREFIX + String(k ?? ""));
+     if (key.length !== 16) {
+-      throw new AnswerApiError(
+-        `AES 密钥长度异常（${key.length} 字节），k=${reprString(String(k ?? ""))}`
+-      );
++      throw new AnswerApiError(`AES 密钥长度异常（${key.length} 字节）`);
+     }
+     let raw;
+     try {
+@@ -5609,7 +5608,7 @@
+         return "官方答案接口已关闭";
+       }
+       if (!this.active) return `官方答案接口未命中（${this.reason}）`;
+-      return `官方答案接口就绪：${this.instance}/${this.node}，${this.items.length} 个大题，游标 ${this._cursor}，k=${this.k}`;
++      return `官方答案接口就绪：${this.instance}/${this.node}，${this.items.length} 个大题，游标 ${this._cursor}`;
+     }
+     /** 父端/编排器可随时补上合法 openId（下次 `prepare()` 生效）。 */
+     setOpenId(openId) {
+@@ -6834,10 +6833,10 @@
+     }
+     buildSpeakingScript(question, directions = "", targetSeconds = 90) {
+       const seconds = Number(targetSeconds) || 90;
+-      const wordsLow = Math.max(60, Math.trunc(seconds * 2.1));
+-      const wordsHigh = Math.max(wordsLow + 20, Math.trunc(seconds * 2.6));
++      const wordsLow = Math.max(1, Math.trunc(seconds * 2.1));
++      const wordsHigh = Math.max(wordsLow + 1, Math.trunc(seconds * 2.6));
+       const lines = [
+-        "【口语录音题】页面上只有一个计时录音按钮，没有参考答案，需要你自己说一段英文。",
++        "【口语录音题】页面上只有一个计时录音按钮，没有参考答案，请直接用英文回答，不要复读题目。",
+         `【题目要求】${String(question.text ?? "").trim().slice(0, 900)}`
+       ];
+       const cleanDirections = String(directions ?? "").trim();
+@@ -6851,7 +6850,7 @@
+       lines.push(
+         "【输出要求】",
+         "1. 只输出可以直接朗读的英文正文；不要标题、不要 markdown、不要括号说明、不要中文。",
+-        `2. 长度约 ${wordsLow}-${wordsHigh} 词，句子短、口语化，适合朗读。`,
++        `2. 回答稿目标 ${seconds} 秒，长度约 ${wordsLow}-${wordsHigh} 词，句子短、口语化，适合朗读。`,
+         "3. 紧扣题目要求组织内容，并结合相关材料给出具体回答。"
+       );
+       return lines.join("\n");
+@@ -7595,10 +7594,20 @@
+   var SECRET_KEYS = [
+     "api_key",
+     "token_full",
++    "answer_api_secret",
+     "stt_api_key",
++    "stt_tencent_secret_id",
+     "stt_tencent_secret_key",
+     "tts_api_key"
+   ];
++  function extractConfigSecrets(config) {
++    if (!config) return [];
++    return [
++      .../* @__PURE__ */ new Set(
++        SECRET_KEYS.map((key) => String(config[key] ?? "").trim()).filter(Boolean)
++      )
++    ];
++  }
+   var LOG_STORAGE_KEY = "unipus.logs.v1";
+   var LOG_PERSIST_LIMIT = 300;
+   var LOG_PERSIST_MAX_AGE_MS = 6 * 60 * 60 * 1e3;
+@@ -7640,6 +7649,8 @@
+     _now;
+     _entries = [];
+     _id = 0;
++    _configSecrets = [];
++    _extraSecrets = [];
+     _secrets = [];
+     _subscribers = /* @__PURE__ */ new Set();
+     constructor(options = {}) {
+@@ -7786,15 +7797,23 @@
+       }
+       this._writePersistedStore(store);
+     }
+-    /** 用配置刷新脱敏 secrets 与 debug 开关。 */
++    _rebuildSecrets() {
++      this._secrets = [...new Set([...this._configSecrets, ...this._extraSecrets])].sort(
++        (a, b) => b.length - a.length
++      );
++    }
++    /** 用配置刷新脱敏 secrets 与 debug 开关，同时保留外部注入的额外密钥。 */
+     setConfig(config) {
+       if (!config) return;
+       if (typeof config.debug_mode === "boolean") this.debugMode = config.debug_mode;
+-      const secrets = SECRET_KEYS.map((key) => String(config[key] ?? "").trim()).filter(Boolean);
+-      this.setSecrets(secrets);
++      this._configSecrets = extractConfigSecrets(config);
++      this._rebuildSecrets();
+     }
+     setSecrets(secrets) {
+-      this._secrets = [...new Set(secrets.map((secret) => String(secret ?? "")).filter(Boolean))];
++      this._extraSecrets = [
++        ...new Set(secrets.map((secret) => String(secret ?? "").trim()).filter(Boolean))
++      ];
++      this._rebuildSecrets();
+     }
+     redact(message) {
+       let text = String(message ?? "");
+@@ -10950,6 +10969,7 @@
+       if (iterations > 6e3) break;
+       const elapsed = nowFn() - start;
+       const monitor = readMonitor(win);
++      if (monitor?.rateLimitCode) return false;
+       if (monitor?.lastError) {
+         emitCatalogLog(logger, monitor.lastError, "warning");
+         return false;
+@@ -11648,6 +11668,7 @@
+   }
+   function isPlainTextRecordQuestion(question) {
+     if (questionTypeName(question) !== "RECORD") return false;
++    if (question.speaking_intent === "answer" || question.speaking_intent === "unknown") return false;
+     const items = question.record_items ?? [];
+     if (items.some((item) => item.vocab === true || item.role_play === true)) return false;
+     return !items.length || items.some((item) => !String(item.url ?? "").trim());
+@@ -11700,6 +11721,7 @@
+     return sentences >= 3 || words.length >= 60;
+   }
+   function isFreeResponseRecordItem(question, template, item) {
++    if (question?.speaking_intent === "answer") return true;
+     const root = question?.element ?? null;
+     const hasSampleAudio = Boolean(String(item?.url ?? "").trim());
+     // oral_personal_state 这类分组会把 item.text 清空（hideTextGroup），此时用整页题干兜底，
+@@ -12621,6 +12643,14 @@
+     _findRecordContainers(doc) {
+       const out = [];
+       const seen = /* @__PURE__ */ new Set();
++      for (const root of queryAll(doc, ".p-oral-personal-state", this.win)) {
++        if (this._visible(root, ".p-oral-personal-state-flow-wrapper .button-start").length) {
++          if (!seen.has(root)) {
++            seen.add(root);
++            out.push(root);
++          }
++        }
++      }
+       for (const button of queryAll(doc, RECORD_BUTTON_SELECTOR, this.win)) {
+         let node = button.closest(
+           ".oral-study-sentence, .oral-paragraph-container, .p-oral-personal-state, .dialog-follow-question-wrapper, .question-video-dub-pc .question-common-abs-reply > .item"
+@@ -12927,10 +12957,28 @@
+     }
+     _parseRecord(container) {
+       const buttons = this._visible(container, RECORD_BUTTON_SELECTOR);
+-      if (!buttons.length) return null;
+       const personalPrompt = container.querySelector(
+         ".oral-personal-state-sentence-container, .oral-personal-state-oral-container"
+       );
++      if (!buttons.length) {
++        if (!container.matches(".p-oral-personal-state") || !this._visible(container, ".p-oral-personal-state-flow-wrapper .button-start").length) return null;
++        const prompt = textOf2(personalPrompt?.querySelector(".component-htmlview"));
++        if (!prompt) {
++          this._markIncomplete("限时口语题缺少题干");
++          return null;
++        }
++        return {
++          number: 0,
++          text: prompt,
++          q_type: "RECORD" /* RECORD */,
++          element: container,
++          directions: container.ownerDocument ? extractDirectionsFromPage(container.ownerDocument) : "",
++          record_items: [{ text: "", url: "", prompt }],
++          blank_count: 1,
++          speaking_intent: "answer",
++          needs_speech_script: true
++        };
++      }
+       const vocabWrapper = matchesAny(container, ".vocabulary-wrapper") ? container : container.querySelector(".vocabulary-wrapper");
+       const doc = container.ownerDocument;
+       const directions = doc ? extractDirectionsFromPage(doc) : "";
+@@ -13193,7 +13241,7 @@
+         if (seenRows.has(row)) continue;
+         seenRows.add(row);
+         const scope = singleButtonScopeOf(button, row);
+-        const url = audioUrlOf(row) || extractFiberRecordAudioUrl(button, row);
++        const url = personalPrompt ? "" : audioUrlOf(row) || extractFiberRecordAudioUrl(button, row);
+         const sentence = pickTargetLine(button, row, scope);
+         const dialogWrapper = button.closest(".dialog-follow-question-wrapper");
+         const contextRoot = dialogWrapper && this._visible(dialogWrapper, RECORD_BUTTON_SELECTOR).length === 1 ? dialogWrapper : scope;
+@@ -13215,7 +13263,7 @@
+       const hasBlankItem = items.some(
+         (item) => !String(item.url ?? "").trim() && /_{2,}|\[\s*\]/.test(String(item.text ?? ""))
+       );
+-      return {
++      const question = {
+         number: 0,
+         text: textOf2(container).slice(0, 900) || "跟读录音",
+         q_type: "RECORD" /* RECORD */,
+@@ -13229,6 +13277,8 @@
+         ),
+         blank_count: 1
+       };
++      if (personalPrompt) question.speaking_intent = "answer";
++      return question;
+     }
+     _parseChecklist(container) {
+       const rows = queryAllRaw(container, "tbody tr.ant-table-row, tr.ant-table-row");
+@@ -15144,6 +15194,7 @@
+           text: stem || this.stemText(group.element),
+           q_type: "RECORD" /* RECORD */,
+           element: node,
++          directions: this.groupDirection(group.element),
+           record_items: items,
+           blank_count: 1,
+           sample_audio: localAudios,
+@@ -15296,19 +15347,19 @@
+   function isV3Kind(pageKind) {
+     return pageKind === "player_v3_shell" || pageKind === "player_v3_frame" || pageKind === "player_v3_quiz_frame";
+   }
+-  function questionSummary(question) {
++  function questionSummary(question, secrets) {
+     const blanks = question.banked_blanks ?? [];
+     return {
+       number: Number(question.number) || 0,
+       q_type: String(question.q_type ?? ""),
+-      textSnippet: cleanText(question.text ?? "").slice(0, 160),
++      textSnippet: redactErrorText(cleanText(question.text ?? ""), secrets).slice(0, 160),
+       optionCount: (question.options ?? []).length,
+       inputCount: Array.isArray(question.inputs) ? question.inputs.length : 0,
+       blankCount: Number(question.blank_count) || blanks.length || 0,
+       hasHint: blanks.some((blank) => Boolean(String(blank?.hint ?? "").trim()))
+     };
+   }
+-  function captureV2(doc, win) {
++  function captureV2(doc, win, secrets) {
+     const parser = new V2QuestionParser({ win });
+     let questions = [];
+     try {
+@@ -15334,10 +15385,16 @@
+       containerCount,
+       incomplete: Boolean(parser.incomplete),
+       pageNeedsAnswer: needsAnswer,
+-      directions: extractDirectionsFromPage(doc).slice(0, 400),
+-      submitButton: { found: Boolean(submit), text: textOf4(submit).slice(0, 60) },
+-      nextPageButton: { found: Boolean(next), text: textOf4(next).slice(0, 60) },
+-      questions: questions.map(questionSummary)
++      directions: redactErrorText(extractDirectionsFromPage(doc), secrets).slice(0, 400),
++      submitButton: {
++        found: Boolean(submit),
++        text: redactErrorText(textOf4(submit), secrets).slice(0, 60)
++      },
++      nextPageButton: {
++        found: Boolean(next),
++        text: redactErrorText(textOf4(next), secrets).slice(0, 60)
++      },
++      questions: questions.map((question) => questionSummary(question, secrets))
+     };
+   }
+   function captureV3(doc, win, secrets) {
+@@ -15349,7 +15406,7 @@
+         kind: String(group.kind ?? ""),
+         submitted: parser.groupSubmitted(group.element),
+         questionCount: topLevelQuestionNodes(group.element).length,
+-        key: parser.groupKey(group.element, group.type)
++        key: redactErrorText(parser.groupKey(group.element, group.type), [...secrets])
+       }));
+     } catch {
+       groups = [];
+@@ -15392,7 +15449,8 @@
+     while (svg.firstChild) svg.removeChild(svg.firstChild);
+     svg.setAttribute("data-snapshot-omitted", "children");
+   }
+-  function sanitizeClone(root) {
++  function sanitizeClone(root, secrets = []) {
++    const secretList = [...secrets];
+     for (const element of queryAll3(root, DROP_SELECTOR)) {
+       element.remove();
+     }
+@@ -15408,8 +15466,13 @@
+           element.removeAttribute(attribute.name);
+           continue;
+         }
+-        if (HAS_DATA_URI_RE.test(attribute.value)) {
+-          element.setAttribute(attribute.name, attribute.value.replace(DATA_URI_RE, "<data-uri>"));
++        let value = attribute.value;
++        if (HAS_DATA_URI_RE.test(value)) {
++          value = value.replace(DATA_URI_RE, "<data-uri>");
++        }
++        value = redactErrorText(value, secretList);
++        if (value !== attribute.value) {
++          element.setAttribute(attribute.name, value);
+         }
+       }
+     }
+@@ -15423,6 +15486,7 @@
+           if (HAS_DATA_URI_RE.test(value)) {
+             value = value.replace(DATA_URI_RE, "<data-uri>");
+           }
++          value = redactErrorText(value, secretList);
+           if (value.length > TEXT_NODE_LIMIT) {
+             value = `${value.slice(0, TEXT_NODE_LIMIT)}…[truncated ${value.length - TEXT_NODE_LIMIT}]`;
+           }
+@@ -15440,12 +15504,12 @@
+       return text.length;
+     }
+   }
+-  function captureSanitizedHtml(doc, limitBytes = SNAPSHOT_HTML_LIMIT_BYTES) {
++  function captureSanitizedHtml(doc, limitBytes = SNAPSHOT_HTML_LIMIT_BYTES, secrets = []) {
+     const core = pickCoreElement(doc);
+     if (!core) return "";
+     try {
+       const clone = core.cloneNode(true);
+-      sanitizeClone(clone);
++      sanitizeClone(clone, secrets);
+       const html = clone.outerHTML;
+       if (byteLength(html) <= limitBytes) return html;
+       const encoder = new TextEncoder();
+@@ -15462,9 +15526,28 @@
+       return "";
+     }
+   }
+-  function recentLogs(logs) {
++  function recentLogs(logs, secrets) {
+     if (!logs || !logs.length) return [];
+-    return logs.slice(-SNAPSHOT_RECENT_LOG_LIMIT).map((entry) => ({ ...entry }));
++    return logs.slice(-SNAPSHOT_RECENT_LOG_LIMIT).map((entry) => ({
++      ...entry,
++      message: redactErrorText(entry.message, secrets)
++    }));
++  }
++  function sanitizeSnapshotValue(value, secrets, key = "") {
++    if (/^(?:k|.*(?:secret|token|password|authorization|cookie).*)$/i.test(key)) {
++      return "<redacted>";
++    }
++    if (typeof value === "string") return redactErrorText(value, secrets);
++    if (Array.isArray(value)) return value.map((item) => sanitizeSnapshotValue(item, secrets));
++    if (value && typeof value === "object") {
++      return Object.fromEntries(
++        Object.entries(value).map(([childKey, childValue]) => [
++          childKey,
++          sanitizeSnapshotValue(childValue, secrets, childKey)
++        ])
++      );
++    }
++    return value;
+   }
+   function capturePageStructureSnapshot(options = {}) {
+     const doc = safeDocument2(options.doc);
+@@ -15487,13 +15570,15 @@
+       capturedAt,
+       url,
+       pageKind: String(pageKind),
+-      title: cleanText(doc?.title ?? "").slice(0, 200),
++      title: redactErrorText(cleanText(doc?.title ?? ""), secrets).slice(0, 200),
+       viewport,
+-      v2: doc && !isV3Kind(String(pageKind)) ? captureV2(doc, win) : null,
++      v2: doc && !isV3Kind(String(pageKind)) ? captureV2(doc, win, secrets) : null,
+       v3: doc && isV3Kind(String(pageKind)) ? captureV3(doc, win, secrets) : null,
+-      officialAnswer: options.officialAnswer ? { ...options.officialAnswer } : null,
+-      recentLogs: recentLogs(options.logs),
+-      sanitizedHtml: doc ? captureSanitizedHtml(doc, options.htmlLimitBytes) : ""
++      officialAnswer: options.officialAnswer
++        ? sanitizeSnapshotValue(options.officialAnswer, secrets)
++        : null,
++      recentLogs: recentLogs(options.logs, secrets),
++      sanitizedHtml: doc ? captureSanitizedHtml(doc, options.htmlLimitBytes, secrets) : ""
+     };
+   }
+ 
+@@ -16442,7 +16527,9 @@
+       if (mic.pushRolePlayBuffers) mic.pushRolePlayBuffers(decoded);
+       mic.arm(true);
+       const activeSeat = first3(root, ROLE_SEAT_SELECTORS, win) ?? seat;
+-      safeClick(activeSeat, win) || jsMouseClick(activeSeat, win);
++      const recordIcon = activeSeat.querySelector(":scope > svg");
++      if (recordIcon) jsMouseClick(recordIcon, win);
++      else safeClick(activeSeat, win) || jsMouseClick(activeSeat, win);
+       const timeout = deps.rolePlayTimeoutMs ?? clamp(recordTimeMs * 2 + 6e4, 9e4, 6e5);
+       for (; ; ) {
+         if (deps.signal?.aborted) return false;
+@@ -17167,7 +17254,8 @@
+   }
+   function buildScriptPrompt(question, item, deps) {
+     const builder = deps.promptBuilder ?? new PromptBuilder();
+-    const target = Number(deps.targetSeconds ?? 89);
++    const limit = recordingLimit(question.element ?? null, String(question.directions ?? ""));
++    const target = scriptTarget(limit, Number(deps.targetSeconds ?? 89));
+     const base = builder.buildSpeakingScript(
+       { ...question, text: itemText(item, question) || item.prompt || question.text },
+       String(question.directions ?? ""),
+@@ -17193,7 +17281,8 @@
+     }
+     try {
+       const answer = await ai.ask(prompt, { screenshot });
+-      const script = cleanSpeechScript(answer ?? "");
++      const stem = itemText(item, question) || item.prompt || question.text;
++      const script = answerScript(answer ?? "", stem);
+       return script || null;
+     } catch {
+       return null;
+@@ -17271,6 +17360,31 @@
+     }
+     return best;
+   }
++  /** 只读录音时限：优先页面倒计时，其次题目说明（"one minute to talk" 等）；准备倒计时不算。 */
++  function recordingLimit(root, directions) {
++    if (root && typeof root.querySelectorAll === "function") {
++      for (const timer of root.querySelectorAll('.count-down-time, [class*="i-record-count-down_title-wrapper"]')) {
++        const clock = /(?:录音时长|作答时长|^\s*)\s*[:：]?\s*(\d{1,2}):([0-5]\d)/.exec(timer.textContent ?? "");
++        const seconds = clock && Number(clock[1]) * 60 + Number(clock[2]);
++        if (seconds) return seconds;
++      }
++    }
++    const text = String(directions ?? "");
++    const match = /(?:no more than|up to|within|at most|limited to|(?:speak|talk|record) for|不超过|限时|录音时长)\s*[:：]?\s*(one|two|three|\d+(?:\.\d+)?)\s*(minutes?|mins?|seconds?|secs?|分钟|秒)/i.exec(text) ??
++      /\b(one|two|three|\d+(?:\.\d+)?)\s*(minutes?|mins?|seconds?|secs?)\s+to\s+(?:speak|talk|record)\b/i.exec(text);
++    if (!match) return void 0;
++    const amount = Number(match[1]) || ["one", "two", "three"].indexOf(match[1].toLowerCase()) + 1;
++    return amount * (/^m|分钟/i.test(match[2]) ? 60 : 1) || void 0;
++  }
++  function scriptTarget(limit, target = 89) {
++    return limit ? Math.max(1, Math.min(target, Math.floor(limit * 0.85), limit - 3)) : target;
++  }
++  /** AI 写稿若只是复读题干则丢弃（录一遍题目必为 0 分）。 */
++  function answerScript(raw, stem) {
++    const script = cleanSpeechScript(raw);
++    const words = (s) => s.toLowerCase().replace(/[^a-z]/g, "");
++    return words(script) && words(script) !== words(stem) ? script : "";
++  }
+   /** 音频已经开始播放、但平台还没起录的那段时间（秒）：这段声音录不进去。 */
+   function recordHeadLossSeconds(streamAt, timerStartAt) {
+     const from = Number(streamAt) || 0;
+@@ -17298,7 +17412,11 @@
+     const win = resolveWin(deps);
+     const root = question.element;
+     if (!root) return "failed";
+-    const buttons = queryAll5(root, RECORD_BUTTON_SELECTOR2, win);
++    const recordButtons = queryAll5(root, RECORD_BUTTON_SELECTOR2, win);
++    const timedStart = !recordButtons.length && root.matches(".p-oral-personal-state")
++      ? first4(root, [".p-oral-personal-state-flow-wrapper .button-start"], win)
++      : null;
++    const buttons = timedStart ? [timedStart] : recordButtons;
+     if (!buttons.length) return "failed";
+     const items = recordItems(question);
+     const targets = [];
+@@ -17313,6 +17431,10 @@
+       for (const [index, button] of buttons.entries()) targets.push({ button, item: {}, buttonIndex: index });
+     }
+     if (!targets.length) return "failed";
++    const limits = targets.map(({ button: limitButton }) => recordingLimit(
++      targets.length === 1 ? root : recordRowOf(limitButton),
++      question.directions ?? ""
++    ));
+     if (items.length && targets.length !== items.length) {
+       log("   录音条目与录音按钮数量不匹配，保留未完成");
+       return "failed";
+@@ -17497,7 +17619,8 @@
+       const target = targets[index];
+       const button = target.button;
+       const item = target.item;
+-      const row = recordRowOf(button);
++      if (timedStart && !timedStart.isConnected) return false;
++      const row = timedStart ? root : recordRowOf(button);
+       // React 在「停止 → 重录」时会换掉按钮节点，旧引用点了没反应（页面一直计时）。
+       // 每次点击前按行重新取一次，取不到再按按钮下标兜底。
+       const buttonIndex = Number.isInteger(target.buttonIndex) ? target.buttonIndex : index;
+@@ -17514,12 +17637,12 @@
+           return button;
+         }
+       };
+-      const freshRow = () => recordRowOf(freshButton()) ?? row;
++      const freshRow = () => timedStart ? root : (recordRowOf(freshButton()) ?? row);
+       // 上一轮/上一条残留的录音还在走（截图里第 3 题 01:00）就先结束它，
+       // 否则本次「开始」会被当成「停止」，时长永远对不上。
+       // 注意：录完后页面常把时长停在那里显示（00:08），必须采两次确认它还在涨才动，
+       // 否则会把「已录完」当成「正在录」，一点就重新开录。
+-      const leftoverA = recordTimerSeconds(freshRow());
++      const leftoverA = timedStart ? null : recordTimerSeconds(freshRow());
+       if (leftoverA !== null && leftoverA > 0) {
+         await sleepFn(900);
+         const leftoverB = recordTimerSeconds(freshRow());
+@@ -17612,7 +17735,7 @@
+         return false;
+       }
+       const baseline = rowState(row);
+-      const pads = source.needsFreeScript ? [RECORD_LEAD_PAD] : [RECORD_LEAD_PAD, RECORD_RETRY_PAD];
++      const pads = timedStart || source.needsFreeScript ? [RECORD_LEAD_PAD] : [RECORD_LEAD_PAD, RECORD_RETRY_PAD];
+       let ok = false;
+       for (const pad of pads) {
+         if (deps.signal?.aborted) return false;
+@@ -17628,69 +17751,91 @@
+             mic.dur = duration = clip.duration + pad;
+             mic.arm(true);
+           } else if (bytes) {
++            const limit = limits[index];
++            const maxSeconds = limit ? Math.max(1, Math.min(RECORD_MAX_SECONDS, limit - pad - 1)) : RECORD_MAX_SECONDS;
+             const loaded = await loadAudioIntoVirtualMic(
+               win,
+               bytes,
+               pad,
+-              mediaUrl ? 0 : RECORD_MAX_SECONDS
++              mediaUrl ? 0 : maxSeconds
+             );
+             if (!loaded.ok) return false;
+             duration = loaded.dur ?? 0;
++            const original = loaded.srcDur ?? duration - pad;
++            log(`   第 ${index + 1} 句音频 ${original.toFixed(1)} 秒${limit ? `，录音上限 ${limit} 秒` : ""}`);
+           } else {
+             return false;
+           }
+           const micCalls0 = virtualMicOf(win)?.getState?.()?.calls ?? 0;
+           const clickAt = Date.now();
+-          const clickStart = freshButton();
++          const clickStart = timedStart || freshButton();
+           safeClick(clickStart, win) || jsMouseClick(clickStart, win);
+-          // 点完不一定马上起录：U校园先申请麦克风再初始化录音器，实测 3~10s 才开始计时。
+-          // 旧逻辑从「点击时刻」死等 duration 秒 → 只截到尾巴，官方判 0 分。
+-          // 现在等页面计时器真正起表，并用 stream 建立时间判断开头有没有被吃掉。
+-          const waitStartMs = deps.recordStartTimeoutMs ?? 15e3;
+-          const startDeadline = clickAt + waitStartMs;
+-          let timerAtStart = null;
+-          let timerStartAt = 0;
+-          let streamAt = 0;
+-          while (Date.now() < startDeadline) {
+-            if (deps.signal?.aborted) return false;
+-            const liveRow = freshRow();
+-            const calls = virtualMicOf(win)?.getState?.()?.calls ?? micCalls0;
+-            if (calls > micCalls0) streamAt = Date.now();
+-            const secs = recordTimerSeconds(liveRow);
+-            if (secs !== null && secs > 0) {
+-              timerAtStart = secs;
+-              timerStartAt = Date.now();
+-              break;
+-            }
+-            const probe = rowState(liveRow);
+-            if (probe.score !== null || probe.uploaded > baseline.uploaded || probe.blob > baseline.blob) break;
+-            await sleepFn(250);
+-          }
+-          if (timerAtStart !== null) {
+-            const target = Math.max(1, Math.ceil(duration));
+-            const headLoss = recordHeadLossSeconds(streamAt, timerStartAt);
+-            if (headLoss >= 1.5) {
+-              const replayed = virtualMicOf(win)?.replay?.() === true;
+-              const startDelay = Math.round((Date.now() - clickAt) / 1e3);
+-              log(
+-                `   第 ${index + 1} 句平台 ${startDelay}s 后才起录（开头 ${headLoss}s 会被吃掉），` +
+-                  (replayed ? "已重放音频补齐" : "重放失败，按剩余音频录")
+-              );
++          if (timedStart) {
++            // 限时自主口语题：点「开始」后先是准备倒计时（可能几十秒），之后才自动开始录音。
++            // 必须先等页面进入录音态（停止图标出现），不能把准备倒计时当成录音计时。
++            const autoStarted = await waitFor(
++              deps,
++              () => rowState(root).stop,
++              deps.oralTimeoutMs ?? 12e4,
++              250
++            );
++            if (!autoStarted) {
++              log(`   第 ${index + 1} 句等待自动录音超时，保留未完成`);
++              return false;
+             }
+-            const timerDeadline = Date.now() + (target + 25) * 1e3;
+-            let lastSecs = timerAtStart;
+-            while (Date.now() < timerDeadline) {
++            const recStartAt = Date.now();
++            await sleepFn(Math.max(0, (duration + 1) * 1e3 - (Date.now() - recStartAt)));
++            log(`   第 ${index + 1} 句自动录音已结束等待，按音频时长 ${Math.round(duration)}s 停止`);
++          } else {
++            // 点完不一定马上起录：U校园先申请麦克风再初始化录音器，实测 3~10s 才开始计时。
++            // 旧逻辑从「点击时刻」死等 duration 秒 → 只截到尾巴，官方判 0 分。
++            // 现在等页面计时器真正起表，并用 stream 建立时间判断开头有没有被吃掉。
++            const waitStartMs = deps.recordStartTimeoutMs ?? 15e3;
++            const startDeadline = clickAt + waitStartMs;
++            let timerAtStart = null;
++            let timerStartAt = 0;
++            let streamAt = 0;
++            while (Date.now() < startDeadline) {
+               if (deps.signal?.aborted) return false;
+-              const secs = recordTimerSeconds(freshRow());
+-              if (secs !== null) lastSecs = secs;
+-              if (lastSecs >= target) break;
++              const liveRow = freshRow();
++              const calls = virtualMicOf(win)?.getState?.()?.calls ?? micCalls0;
++              if (calls > micCalls0) streamAt = Date.now();
++              const secs = recordTimerSeconds(liveRow);
++              if (secs !== null && secs > 0) {
++                timerAtStart = secs;
++                timerStartAt = Date.now();
++                break;
++              }
++              const probe = rowState(liveRow);
++              if (probe.score !== null || probe.uploaded > baseline.uploaded || probe.blob > baseline.blob) break;
+               await sleepFn(250);
+             }
+-            log(`   第 ${index + 1} 句录音计时 ${recordTimerSeconds(freshRow()) ?? lastSecs}s（目标 ${target}s）`);
+-          } else {
+-            const waited = Date.now() - clickAt;
+-            await sleepFn(Math.max(0, (duration + 1) * 1e3 - waited));
+-            log(`   第 ${index + 1} 句页面没有计时器，按音频时长 ${Math.round(duration)}s 等待`);
++            if (timerAtStart !== null) {
++              const target = Math.max(1, Math.ceil(duration));
++              const headLoss = recordHeadLossSeconds(streamAt, timerStartAt);
++              if (headLoss >= 1.5) {
++                const replayed = virtualMicOf(win)?.replay?.() === true;
++                const startDelay = Math.round((Date.now() - clickAt) / 1e3);
++                log(
++                  `   第 ${index + 1} 句平台 ${startDelay}s 后才起录（开头 ${headLoss}s 会被吃掉），` +
++                    (replayed ? "已重放音频补齐" : "重放失败，按剩余音频录")
++                );
++              }
++              const timerDeadline = Date.now() + (target + 25) * 1e3;
++              let lastSecs = timerAtStart;
++              while (Date.now() < timerDeadline) {
++                if (deps.signal?.aborted) return false;
++                const secs = recordTimerSeconds(freshRow());
++                if (secs !== null) lastSecs = secs;
++                if (lastSecs >= target) break;
++                await sleepFn(250);
++              }
++              log(`   第 ${index + 1} 句录音计时 ${recordTimerSeconds(freshRow()) ?? lastSecs}s（目标 ${target}s）`);
++            } else {
++              const waited = Date.now() - clickAt;
++              await sleepFn(Math.max(0, (duration + 1) * 1e3 - waited));
++              log(`   第 ${index + 1} 句页面没有计时器，按音频时长 ${Math.round(duration)}s 等待`);
++            }
+           }
+           // 停止只点一次。这页按钮「停止」后会立刻换成「重录」图标，
+           // recordActiveState 会把重录图标判成「还在录音」→ 再补点就是清掉刚录好的重来。
+@@ -17749,7 +17894,7 @@
+         results[index] = await recordRow(index);
+       }
+       const missing = results.map((value, index) => value ? -1 : index).filter((index) => index >= 0);
+-      if (missing.length) {
++      if (missing.length && !timedStart) {
+         log(`   有 ${missing.length} 条没有录制结果，补录: ${missing.map((i) => i + 1).join(",")}`);
+         for (const index of missing) {
+           if (deps.signal?.aborted) return "failed";
+@@ -19096,9 +19241,13 @@
+         [...liveGroup.querySelectorAll("audio[src]")].map((audio) => attr3(audio, "src")).filter((src) => /^https?:\/\//i.test(src) && !sampleUrls.includes(src))
+       );
+       try {
+-        const loaded = await loadAudioIntoVirtualMic(win, bytes, prep + 0.8, synthesized ? 105 : 0);
++        const limit = recordingLimit(liveNode ?? liveGroup, "") ?? recordingLimit(liveGroup, question.directions ?? "");
++        const maxSeconds = limit ? Math.max(1, Math.min(105, limit - 1.8)) : 105;
++        const loaded = await loadAudioIntoVirtualMic(win, bytes, prep + 0.8, synthesized ? maxSeconds : 0);
+         if (!loaded.ok) return false;
+         const clip = loaded.dur ?? 0;
++        const sourceLabel = synthesized ? (scriptAnswer ? `AI 写稿 + TTS（${String(scriptAnswer).split(/\s+/).length} 词）` : "原文朗读 + TTS") : "原声";
++        this.log(`  v3 录音来源：${sourceLabel}，音频 ${(loaded.srcDur ?? clip - prep - 0.8).toFixed(1)} 秒${limit ? `，录音上限 ${limit} 秒` : ""}`);
+         liveGroup = this._resolveLiveRecordGroup(liveGroup, sig, targetId);
+         liveNode = this._resolveLiveRecordNode(liveGroup, question) ?? liveNode;
+         const startButton = (initialButton.isConnected ? initialButton : this._recordButton(liveNode)) ?? initialButton;
+@@ -19335,6 +19484,8 @@
+         return "failed";
+       }
+       this.last_rejection = "";
++      const monitor = readMonitor(targetDoc?.defaultView ?? this.win);
++      monitor?.reset();
+       safeClick(button, this.win) || jsMouseClick(button, this.win);
+       const timeout = Math.max(100, options.timeoutMs ?? this._submitTimeout);
+       const start = this._now();
+@@ -19342,10 +19493,11 @@
+       for (; ; ) {
+         attempts += 1;
+         if (signal?.aborted) return "failed";
++        if (monitor?.rateLimitCode) return "failed";
+         const current = resolveGroup();
+         if (!current) return "failed";
+         button = this.findSubmitButton(current);
+-        if (this.buttonIsSubmitted(button) || current.querySelector('[class*="answerPreview"]')) {
++        if (!monitor?.inFlight && (this.buttonIsSubmitted(button) || current.querySelector('[class*="answerPreview"]'))) {
+           return "graded";
+         }
+         if (targetDoc) {
+@@ -22068,6 +22220,16 @@
+     }
+     return false;
+   }
++  function submitFailure(win) {
++    const code = readMonitor(win)?.rateLimitCode;
++    if (code) {
++      return {
++        outcome: "rate_limited",
++        reason: `平台限制提交频率（${code}），请休息几分钟后再继续学习`
++      };
++    }
++    return { outcome: "error", reason: "提交未被确认" };
++  }
+   var TaskOrchestrator = class {
+     config;
+     logger;
+@@ -22681,10 +22843,8 @@
+                 options.submitTimeoutMs
+               );
+               if (submitted === false) {
+-                this._log("提交未被确认，保留任务为未完成", "error");
+                 return {
+-                  outcome: "error",
+-                  reason: "提交未被确认",
++                  ...submitFailure(win),
+                   pages,
+                   question_types: questionTypes
+                 };
+@@ -23079,7 +23239,9 @@
+           textQuestionsToAnswer,
+           recordQuestions
+         );
+-        const needsRecordSubmit = recordQuestions.length > 0 && !sawSkippedRecord && !selfSubmittingOnly && Boolean(findVisibleSubmitButton(doc));
++        const recordSubmitButton = recordQuestions.length > 0 && !sawSkippedRecord ? findVisibleSubmitButton(doc) : null;
++        const rolePlayNeedsSubmit = recordSubmitButton !== null && !this._isQuizButtonDisabled(recordSubmitButton) && recordQuestions.some((question) => (question.record_items ?? []).some((item) => item.role_play === true));
++        const needsRecordSubmit = recordSubmitButton !== null && (!selfSubmittingOnly || rolePlayNeedsSubmit);
+         const selfSubmittingPage = textQuestionsToAnswer.length > 0 && textQuestionsToAnswer.every(
+           (question) => ["SELF_CHECK", "CHECKLIST", "VOCABULARY_FLASHCARD", "DISCUSSION_BOARD"].includes(
+             questionTypeName(question)
+@@ -23155,10 +23317,8 @@
+               pollMs: 50
+             });
+             if (!completed) {
+-              this._log("提交未被确认，保留任务为未完成", "error");
+               return {
+-                outcome: "error",
+-                reason: "提交未被确认",
++                ...submitFailure(win),
+                 pages,
+                 question_types: questionTypes,
+                 answered
+@@ -23169,7 +23329,7 @@
+             this._log("未找到提交按钮，保留任务为未完成", "error");
+             return { outcome: "error", reason: "未找到提交按钮", pages, question_types: questionTypes };
+           }
+-        } else if (selfSubmittingOnly) {
++        } else if (selfSubmittingOnly && !needsRecordSubmit && !sawSkippedRecord) {
+           this._log("本页录音已逐条上传/评分，无需点击提交");
+         }
+         const nextSubpage = page < maxPages - 1 ? findNextUncompletedCircle() ?? findNextHeaderTab(doc) : null;
+@@ -23807,7 +23967,7 @@
+       if (RECORD_TYPES.has(name)) return false;
+       return true;
+     }
+-    /** 纯自提交录音页：vocab / role_play / ORAL_ALOUD，逐条上传评分，无需点「提交」。 */
++    /** 逐条上传评分的录音页；角色扮演有可用提交按钮时仍需整页提交。 */
+     _isSelfSubmittingRecordPage(textQuestions, recordQuestions) {
+       if (textQuestions.length || !recordQuestions.length) return false;
+       return recordQuestions.every((question) => {
+@@ -25060,7 +25220,7 @@
+                 continue;
+               }
+               if (status === "failed") {
+-                return { outcome: "error", reason: "提交未被确认", rejected: sawRejected };
++                return { ...submitFailure(doc.defaultView), rejected: sawRejected };
+               }
+             }
+           }
+@@ -26946,13 +27106,7 @@
+       return snapshot;
+     }
+     _snapshotSecrets() {
+-      return [
+-        this._config.api_key,
+-        this._config.token_full,
+-        this._config.stt_api_key,
+-        this._config.tts_api_key,
+-        this._config.answer_api_secret
+-      ].map((secret) => String(secret ?? "").trim()).filter(Boolean);
++      return extractConfigSecrets(this._config);
+     }
+     _officialAnswerSnapshot() {
+       const provider = this._answerProvider;
+@@ -27680,6 +27834,12 @@
+       while (!signal?.aborted && !this._disposed) {
+         const result = await this._solveCurrentPage(signal);
+         if (signal?.aborted || this._stopRequested) return;
++        if (result.outcome === "rate_limited") {
++          this._error = result.reason || "平台限制提交频率";
++          this._stopRequested = true;
++          this._finishBatch(`${this._error}。批量任务已停止，已保留勾选，稍后点击「开始处理」继续`, "warning");
++          return;
++        }
+         if (result.outcome === "done") {
+           const types = result.question_types ?? [];
+           const v3Scoped = this._pageKind === "player_v3_frame" || this._pageKind === "player_v3_shell";
+@@ -29001,13 +29161,7 @@
+         win: pageWin,
+         pageKind: classifyPage(currentHref3(pageWin), pageDoc),
+         logs: logger.snapshot(),
+-        secrets: [
+-          workerConfig.api_key,
+-          workerConfig.token_full,
+-          workerConfig.stt_api_key,
+-          workerConfig.tts_api_key,
+-          workerConfig.answer_api_secret
+-        ].filter(Boolean)
++        secrets: extractConfigSecrets(workerConfig)
+       })
+     );
+     bridge.registerHandler("configChanged", (payload) => {
+@@ -32939,7 +33093,7 @@
+   // src/ui/workbench.ts
+   var PANEL_STORAGE_KEY = "unipus.panel.v1";
+   var PANEL_HOST_ID = "unipus-ai-helper-host";
+-  var REPO_URL = "https://github.com/YSJohnson/UnipusAI-Helper";
++  var REPO_URL = "https://github.com/zywwzy1221/UnipusAI-Helper";
+   var SVG_NS = "http://www.w3.org/2000/svg";
+   var GITHUB_ICON_PATH = "M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.012 8.012 0 0 0 16 8c0-4.42-3.58-8-8-8Z";
+   var PANEL_EXPANDED_WIDTH = 410;
+@@ -35983,7 +36137,7 @@
+   // src/index.ts
+   var VERSION = (() => {
+     try {
+-      return true ? "0.1.35-patched" : "0.1.35-patched";
++      return true ? "0.1.36-patched" : "0.1.36-patched";
+     } catch {
+       return "0.1.7";
+     }
