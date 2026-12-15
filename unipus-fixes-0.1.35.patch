@@ -1,0 +1,2192 @@
+--- unipus-debug/.bak-0.1.32.js	2026-12-15 14:49:14.084779500 +0800
++++ unipus-debug/unipus-ai-helper.patched.user.js	2026-12-15 15:15:38.257696000 +0800
+@@ -1,7 +1,7 @@
+ // ==UserScript==
+ // @name         UnipusAI-Helper (U校园 AI 版全功能助手)
+ // @namespace    https://github.com/YSJohnson/UnipusAI-Helper
+-  // @version      0.1.32
++  // @version      0.1.35
+ // @description  轻量级 U 校园 AI 版油猴/脚本猫自动化学习助手：支持双代播放器(course-v2/v3)、官方答案接口、OpenAI 兼容大模型、全题型自动作答、虚拟麦克风口语注入、目标正确率控分与磨砂悬浮工作台。
+ // @author       YSJohnson
+ // @license      AGPL-3.0-or-later
+@@ -29579,7 +29579,7 @@
+ /* 原生分段控件（Segmented Control） */
+ .uph-tabs {
+   display: grid;
+-  grid-template-columns: repeat(3, minmax(0, 1fr));
++  grid-template-columns: repeat(4, minmax(0, 1fr));
+   gap: 2px;
+   flex: 0 0 auto;
+   margin: 10px 12px 0;
+@@ -31244,6 +31244,1698 @@
+ }
+ `;
+ 
++  // ---- 刷时长引擎（ucloud-timer v14.1.0 融合） ----
++// src/features/timer.ts
++// 融合自「U校园 AI版 · 刷时长」v14.1.0：读平台接口拿必修真时长、按单元/章节/节目三级树还原排序、
++// 强刷跳转 + 位置自证 + 反空闲 + 满速保活 + 自动测速。独立面板已剥离，统一接入工作台「刷时长」Tab。
++function createUnipusTimer(options = {}) {
++  const W = options.win || (typeof window !== 'undefined' ? window : null);
++  const D = options.doc || (W && W.document) || null;
++  const logger = options.logger || {};
++  if (!W || !D) return null;
++  const LOC = W.location;
++  const TIMER_VERSION = '14.1.0';
++  const STORE_PREFIX = 'unipus.timer.';
++
++  /* 存储：统一走助手的 GM 封装（无 GM 时自动落内存），键加前缀避免与助手配置冲突 */
++  const store = {
++    get(k, dft) {
++      try {
++        const raw = gmGetValue(STORE_PREFIX + k, void 0);
++        if (raw === void 0 || raw === null) return dft;
++        if (typeof raw === 'string') { try { return JSON.parse(raw); } catch (e) { return raw; } }
++        return raw;
++      } catch (e) { return dft; }
++    },
++    set(k, v) {
++      try { gmSetValue(STORE_PREFIX + k, JSON.stringify(v)); } catch (e) {}
++    }
++  };
++
++  const awakeTimers = [];
++  let awakeOn = false;
++  const bootTimers = [];
++  function trackInterval(fn, ms) { const id = setInterval(fn, ms); bootTimers.push(id); return id; }
++  function trackTimeout(fn, ms) { const id = setTimeout(fn, ms); bootTimers.push(id); return id; }
++
++  const CFG = Object.assign({
++    targetHours: 20,     // 目标必修总时长
++    stayMin: 30,         // 单节最长停留（分钟）
++    stopAtGoal: true,    // 达标自动停
++    autoResume: true,    // 刷新后自动接着跑
++    autoPlay: true,      // 自动播放 + 周期交互，把计分速率压到 1.0x
++    doneOnly: false      // 只给「平台已标记完成」的节目重复挂时长，没做完的一律跳过
++  }, store.get('cfg', {}));
++
++  function saveCfg() { store.set('cfg', CFG); }
++
++  const ST = Object.assign({
++    run: false,
++    cur: '',        // 当前节点 id
++    due: 0,         // 本轮结束时间戳
++    last: '',       // 上一节
++    tpl: '',        // 播放页 base url（含 query）
++    key: '',        // course-v2:xxx（当前课程播放页的键）
++    keyCid: '',     // key 属于哪门课：和 cid 不一致就绝不拿去拼地址
++    cid: '',        // courseResourceId（当前课程）
++    total: 0,       // 平台承认的必修总秒数
++    extra: 0,       // 一轮额度用完后整体追加
++    units: [],      // [{id, cap, name, req}] 单元顺序与名称
++    nodes: {},      // id -> {id, unit, path, dur, req, name}
++    nav: null,      // {id, at, h, n, tries} 跳转自证状态
++    at: 0
++  }, store.get('st', {}));
++
++  /* 折叠状态：单元 OPEN{ u1:true } / 章节 SEC（缺省展开，只有显式 false 才收起） */
++  const OPEN = Object.assign({}, store.get('open', {}));
++  const SEC = Object.assign({}, store.get('sec', {}));
++
++  /* 刷新时间戳 */
++  const POLL = { total: 0, unit: 0, all: 0 };
++
++  function saveSt() { ST.at = Date.now(); store.set('st', ST); }
++
++  /* ================================================================
++   * 1. 平台接口
++   *    totalAndUnitSituation  -> 总分 + 每单元（duration 就是计分时长）
++   *    unitTaskSituation      -> 单元内树，叶子带 nodeId / duration / required
++   * ================================================================ */
++  const API = 'https://uai.unipus.cn';
++
++  function jget(url) {
++    return (W.fetch || fetch)(API + url, { credentials: 'include', mode: 'cors' })
++      .then(r => r.json())
++      .catch(() => null);
++  }
++
++  let ME = null;
++  async function me() {
++    if (ME) return ME;
++    const j = await jget('/api/account/user/info');
++    const u = j && j.value && j.value.userInfo;
++    if (u && u.appUserId) ME = { uid: String(u.appUserId), sso: String(u.ssoId || '') };
++    return ME;
++  }
++
++  function keyFromHash() {
++    const m = LOC.hash.match(/^#\/(course-v[0-9]+:[^/]+)/);
++    return m ? m[1] : '';
++  }
++  /* 老壳：ucloud 的 pc.html；新壳：ucontent 直接把播放页做在顶层文档里
++     （地址形如 https://ucontent.unipus.cn/...?...#/course-v2:xxx/courseware/节点）
++     只认 pc.html 的话，在 ucontent 上 tpl 永远是空，跳转全部被拦成「缺少学习页地址」 */
++  function isPcTpl(u) { return /_explorationpc_default\/pc\.html/.test(String(u || '')); }
++  function playerBase() {
++    const raw = String(LOC.href);
++    const h = stripNonce(raw.split('#')[0]);
++    if (isPcTpl(h)) return h;
++    if (/^#\/course-v[0-9]+:[^\/]+\/courseware\//.test(LOC.hash || '')) return h;
++    return '';
++  }
++  function tplFromUrl() { return playerBase(); }
++
++  /* ================================================================
++   * 1.5 当前课程识别（v14.0.2 修复「读的是上一个课」）
++   *
++   * 根因：U 校园是单页应用。从「我的课程」点进另一门课的详情页时，
++   *       document 没有重载，Tampermonkey 脚本不会重新执行 —— 面板还是
++   *       进上一门课时启动的那个实例，ST.cid / ST.key / ST.tpl 全停在
++   *       上一门课。于是「读取进度」查的是旧课，「去学习页」拼的是旧课
++   *       的 course-v* 键，跳过去自然还是旧课。
++   *
++   * 修法：不再信任任何缓存值，每次动作都以「当前页面」现算一遍：
++   *   候选 id ← 当前页面自己请求过的学习记录接口（最可信，一定是本课）
++   *           ← URL 里的 courseId / courseResourceId / resource-detail/N
++   *   校验    ← 逐个试探 totalAndUnitSituation，能返回记录才算数；
++   *             页面上写着「必修学习时长 hh:mm:ss」时，取与它吻合的那个，
++   *             多个候选不会选错课。
++   *   键/模板 ← 当前 hash → 本页 DOM 里出现次数最多的 course-v* → 页面里
++   *             指向 pc.html 的链接；都不属于本课时宁可不去拼地址。
++   * 路由变化（pushState）也每 2s 比对一次，切课立刻清空旧课的节点。
++   * ================================================================ */
++  /* ================================================================
++   * 1.4 「已完成」判定
++   *   平台各版本给叶子的字段不一样，这里按优先级找：
++   *     布尔/0-1  -> finished / isFinished / complete / done / passed …
++   *     百分比    -> progress / percent / completeRate / studyRate …
++   *     枚举字符串-> status / finishStatus / learnStatus …
++   *   全都找不到才退回「已记录时长 > 0」（平台记了时长，说明这条学过）。
++   *   判定结果随节点存进 ST.nodes[].done，开关关掉时完全不影响原逻辑。
++   * ================================================================ */
++  const DONE_BOOL = ['finished', 'isFinished', 'isFinish', 'complete', 'completed', 'isComplete',
++    'done', 'isDone', 'passed', 'isPassed', 'learned', 'isLearned', 'studied', 'isStudied'];
++  const DONE_PCT = ['progress', 'percent', 'completeRate', 'finishedRate', 'finishRate', 'studyRate',
++    'learnRate', 'schedule', 'rate'];
++  const DONE_ENUM = ['status', 'finishStatus', 'learnStatus', 'studyStatus', 'state', 'nodeStatus'];
++
++  function pickDone(n, dur) {
++    let i, k, v;
++    for (i = 0; i < DONE_BOOL.length; i++) {
++      k = DONE_BOOL[i];
++      if (!(k in n)) continue;
++      v = n[k];
++      if (v === true || v === 1 || v === '1' || v === 'true') return { d: true, by: k };
++      if (v === false || v === 0 || v === '0' || v === 'false') return { d: false, by: k };
++    }
++    for (i = 0; i < DONE_PCT.length; i++) {
++      k = DONE_PCT[i];
++      v = n[k];
++      if (v === undefined || v === null || v === '') continue;
++      const num = Number(v);
++      if (!isFinite(num)) continue;
++      const pct = num <= 1.0001 ? num * 100 : num;     // 0~1 与 0~100 两种口径都认
++      return { d: pct >= 99.5, by: k };
++    }
++    for (i = 0; i < DONE_ENUM.length; i++) {
++      k = DONE_ENUM[i];
++      v = n[k];
++      if (v === undefined || v === null || v === '') continue;
++      const t = String(v).toLowerCase().trim();
++      if (/unstart|unlearn|notstart|notstarted|todo|pending|new|doing|learning|progress|^0$|^false$/.test(t)) return { d: false, by: k + ':' + t };
++      if (/finish|complete|done|pass|learned|studied|^end/.test(t)) return { d: true, by: k + ':' + t };
++      const num2 = Number(v);
++      if (isFinite(num2)) return { d: num2 >= 2, by: k + ':' + num2 };   // 0 未学 / 1 学习中 / 2 已完成
++    }
++    return { d: dur > 0, by: 'dur' };
++  }
++
++  function cidFromUrl() { return urlCids()[0] || ''; }
++
++  function urlCids() {
++    const h = String(LOC.href);
++    const out = [];
++    const push = v => { if (v && out.indexOf(v) < 0) out.push(v); };
++    push((h.match(/[?&]courseId=(\d{4,})/) || [])[1]);
++    push((h.match(/[?&]courseResourceId=(\d{4,})/) || [])[1]);
++    push((h.match(/resource-detail\/(\d{4,})/) || [])[1]);
++    push((h.match(/[?&]resourceId=(\d{4,})/) || [])[1]);
++    push((h.match(/[?&]id=(\d{4,})/) || [])[1]);
++    return out;
++  }
++
++  /* 页面自己发过的学习记录请求里带的 id —— 当前这门课的铁证 */
++  function perfCids() {
++    const rows = [];
++    try {
++      (W.performance || performance).getEntriesByType('resource').forEach(e => {
++        const u = e.name || '';
++        if (!/learningDetail|studyRecord|totalAndUnitSituation|unitTaskSituation/i.test(u)) return;
++        const m = u.match(/[?&]id=(\d{4,})/);      // nodeId= / appUserId= 是大写 I，不会误匹配
++        if (m) rows.push({ id: m[1], at: e.startTime || 0 });
++      });
++    } catch (e) {}
++    rows.sort((a, b) => b.at - a.at);                 // 最近请求的排前面
++    const out = [];
++    rows.forEach(r => { if (out.indexOf(r.id) < 0) out.push(r.id); });
++    return out;
++  }
++
++  /* DOM 里出现次数最多的 course-v* 键：本页渲染的就是本课的键 */
++  function domKeys() {
++    const freq = {}, order = [];
++    try {
++      const html = D.documentElement ? D.documentElement.innerHTML : '';
++      const re = /course-v[0-9]+:[A-Za-z0-9._\-:]+/g;
++      let m, guard = 0;
++      while ((m = re.exec(html)) && guard++ < 5000) {
++        const k = m[0].replace(/[.\-]+$/, '');
++        if (k.split(':').length < 3) continue;
++        if (!freq[k]) { freq[k] = 0; order.push(k); }
++        freq[k]++;
++      }
++    } catch (e) {}
++    order.sort((a, b) => freq[b] - freq[a]);
++    return order;
++  }
++
++  /* 页面里真正指向播放页的链接带的 key：一定是本课的操作入口，比全页词频靠谱 */
++  function keyFromLinks() {
++    try {
++      const all = D.querySelectorAll('a[href], [data-href]');
++      for (let i = 0; i < all.length; i++) {
++        const h = all[i].getAttribute('href') || all[i].getAttribute('data-href') || '';
++        const m = h.match(/course-v[0-9]+:[^\/?#"'\s]+/);
++        if (m) return m[0];
++      }
++    } catch (e) {}
++    return '';
++  }
++
++  function domTpl() {
++    try {
++      const all = D.querySelectorAll('a[href], [data-href]');
++      for (let i = 0; i < all.length; i++) {
++        const h = all[i].getAttribute('href') || all[i].getAttribute('data-href') || '';
++        if (/pc\.html/i.test(h)) return stripNonce(h.split('#')[0]);
++      }
++    } catch (e) {}
++    return '';
++  }
++
++  /* 页面上写着的「必修学习时长 hh:mm:ss」，用来挑对课程 id */
++  function pageTotalSec() {
++    try {
++      const box = D.querySelector('#app, #root, main') || D.body;
++      const t = String(box.innerText || '');
++      let m = t.match(/必修学习时长[\s\S]{0,60}?(\d{1,4}):(\d{2}):(\d{2})/);
++      if (m) return (+m[1]) * 3600 + (+m[2]) * 60 + (+m[3]);
++      m = t.match(/必修学习时长[\s\S]{0,40}?(\d{1,4})\s*小时\s*(\d{1,2})\s*分(?:钟)?\s*(\d{1,2})?\s*秒?/);
++      if (m) return (+m[1]) * 3600 + (+m[2]) * 60 + (+(m[3] || 0));
++    } catch (e) {}
++    return 0;
++  }
++
++  async function probeTotal(cid) {
++    const c = await me(); if (!c || !cid) return null;
++    const j = await jget('/api/tla/learningDetail/studyRecord/totalAndUnitSituation/?id=' + cid + '&appUserId=' + c.uid);
++    const v = j && j.value;
++    if (!v || !v.totalDetail) return null;
++    return { total: v.totalDetail.duration || 0, units: v.unitList || [] };
++  }
++
++  const RES = { sig: '', at: 0, cid: '', total: -1, key: '', tpl: '' };
++  function baseSig() { return stripNonce(String(LOC.href).split('#')[0]); }
++
++  async function resolveCourse(force) {
++    const sig = baseSig();
++    if (!force && RES.cid && RES.sig === sig && Date.now() - RES.at < 600000) return RES;
++
++    const cands = [];
++    const add = v => { v = String(v || ''); if (v && cands.indexOf(v) < 0) cands.push(v); };
++    perfCids().forEach(add);      // 当前页发过的请求优先
++    urlCids().forEach(add);
++
++    const want = pageTotalSec();  // 页面上写着的必修时长
++    let best = null;
++    for (let i = 0; i < cands.length; i++) {
++      const t = await probeTotal(cands[i]);
++      if (!t) continue;
++      const d = want ? Math.abs(t.total - want) : 0;
++      if (!best || d < best.d) best = { cid: cands[i], total: t.total, d: d };
++      if (want && d <= 5) break;  // 和页面数字对上了，就是它
++    }
++
++    RES.sig = sig;
++    RES.at = Date.now();
++    const dk = domKeys();
++    RES.key = keyFromHash() || keyFromLinks() || (dk.length === 1 ? dk[0] : '');
++    RES.tpl = playerBase() || domTpl();
++    RES.total = best ? best.total : -1;
++    RES.cid = best ? best.cid : (cands[0] || ST.cid || '');
++    if (best && want && best.d > 5) {
++      uiLog('warn', '课程 ' + best.cid + ' 必修 ' + fmtD(best.total) + ' ≠ 页面 ' + fmtD(want) + '，请核对');
++    }
++    return RES;
++  }
++
++  /* 把识别结果落到状态里；换课就清掉上一门课的树，绝不拿旧节点跑 */
++  function adoptCourse(r) {
++    if (!r || !r.cid) return false;
++    const changed = !!ST.cid && ST.cid !== r.cid;
++    ST.cid = r.cid;
++    if (r.total >= 0) ST.total = r.total;
++    if (r.key) { ST.key = r.key; ST.keyCid = r.cid; }
++    if (r.tpl && (!ST.tpl || changed)) ST.tpl = r.tpl;
++    if (changed) {
++      if (!r.key) { ST.key = ''; ST.keyCid = ''; }
++      ST.nodes = {}; ST.units = []; ST.cur = ''; ST.last = ''; ST.nav = null;
++      ST.run = false; ST.due = 0;
++      try { loopStop(); stopAwake(); } catch (e) {}
++      uiLog('warn', '课程已切换 → ' + r.cid + ' · 已清空上一门课的节点与进度');
++    }
++    saveSt();
++    return changed;
++  }
++
++  /* 页面上真正的「继续学习 / 开始学习」按钮：平台自己跳一定带对课程 */
++  function continueBtn() {
++    const cand = [];
++    try {
++      D.querySelectorAll('button, a, div, span').forEach(el => {
++        if (el.closest && el.closest('#unipus-ai-helper-host')) return;
++        const t = String(el.textContent || '').trim();
++        if (!/^(继续学习|开始学习|继续观看|去学习|进入学习)$/.test(t)) return;
++        const r = el.getBoundingClientRect();
++        if (!r.width || !r.height) return;
++        const rank = el.tagName === 'BUTTON' ? 3 : (el.tagName === 'A' ? 2 : 1);
++        cand.push({ el: el, text: t, rank: rank, area: r.width * r.height });
++      });
++    } catch (e) {}
++    cand.sort((a, b) => b.rank - a.rank || a.area - b.area);
++    return cand[0] || null;
++  }
++
++  async function loadTotal() {
++    const c = await me(); if (!c) return null;
++    const r = await resolveCourse(false);
++    const cid = r.cid || ST.cid;
++    if (!cid) return null;
++    const t = await probeTotal(cid);
++    if (!t) return null;
++    return {
++      total: t.total,
++      units: (t.units || []).map(u => ({ id: u.nodeId, name: u.name, cap: u.caption, req: !!u.required, dur: u.duration || 0 }))
++    };
++  }
++
++  /* 树形返回：叶子带 sec（章节 nodeId）/ secName，并保留平台原始顺序（out 的下标即 ord） */
++  async function loadUnit(unitId) {
++    const c = await me(); if (!c) return [];
++    const r = await resolveCourse(false);
++    const cid = r.cid || ST.cid;
++    const j = await jget('/api/tla/learningDetail/studyRecord/unitTaskSituation?nodeId=' + unitId +
++      '&id=' + cid + '&appUserId=' + c.uid + '&ssoId=' + c.sso);
++    const list = (j && j.value && j.value.list) || [];
++    const out = [];
++    const NM = {};   // nodeId -> name，章节名在遍历到叶子前就已记录
++    let chSeq = 0;   // 无 nodeId 的章节按顺序编号
++
++    /* 单链包装（章 → 唯一子节点 → 节目）会被摊平，避免出现「整单元一个章节」 */
++    function unwrap(n) {
++      let cur = n, g = 0;
++      while (cur && cur.children && cur.children.length === 1 && g++ < 6) {
++        const c2 = cur.children[0];
++        if (!c2.children || !c2.children.length) break;
++        cur = c2;
++      }
++      return cur;
++    }
++
++    (function walk(arr, sec, lvl) {
++      (arr || []).forEach(n => {
++        const nid = n.nodeId || '';
++        const nm = String(n.name || '').trim();
++        if (nid) NM[nid] = nm || NM[nid] || '';
++        const kids = (n.children && n.children.length) ? n.children : null;
++
++        if (kids) {
++          if (nid === unitId) { walk(kids, null, 0); return; }   // 单元自身节点不算章节
++          let ns = sec;
++          if (!ns && lvl === 0) {
++            const u2 = unwrap(n);
++            /* 章节节点没有 nodeId 时按出现顺序造稳定 key，否则会退化成不能折叠的平铺块 */
++            ns = { id: u2.nodeId || nid || ('~c' + (++chSeq)), name: String(u2.name || nm).trim() };
++          }
++          walk(kids, ns, lvl + 1);
++          return;
++        }
++        if (!nid) return;
++
++        /* path 形如 u1/u1g7/u1g8/u1g405：第 1 段是单元、第 2 段就是章节 */
++        const p = String(n.path || '').split('/').filter(Boolean);
++        const dd = pickDone(n, n.duration || 0);
++        out.push({
++          id: nid,
++          path: n.path || nid,
++          dur: n.duration || 0,
++          done: dd.d,
++          dby: dd.by,
++          req: !!n.required,
++          name: nm,
++          tab: n.tabType || '',
++          sec: sec ? (sec.id || '') : '',
++          secName: sec ? (sec.name || '') : '',
++          psec: p.length >= 3 ? p[1] : ''
++        });
++      });
++    })(list, null, 0);
++
++    /* 结构只解析出一个章节、但 path 里明显有多个 → 多套了一层包装，改用 path 的层级 */
++    const sSet = {}, pSet = {};
++    out.forEach(n => { if (n.sec) sSet[n.sec] = 1; if (n.psec) pSet[n.psec] = 1; });
++    if (Object.keys(sSet).length <= 1 && Object.keys(pSet).length > 1) {
++      out.forEach(n => { if (n.psec) { n.sec = n.psec; n.secName = ''; } });
++    }
++    out.forEach(n => {
++      if (n.sec && !n.secName) n.secName = NM[n.sec] || n.sec;
++      delete n.psec;
++    });
++    return out;
++  }
++
++  async function loadAll(log) {
++    const t = await loadTotal();
++    if (!t) { if (log) uiLog('err', '拿不到学习记录：确认已登录，并在课程页打开过「学习记录」'); return false; }
++    ST.total = t.total;
++    const units = t.units || [];
++    const nodes = {};
++    let ord = 0;
++    for (let i = 0; i < units.length; i++) {
++      const arr = await loadUnit(units[i].id);
++      arr.forEach(n => { n.unit = units[i].id; n.ord = ord++; nodes[n.id] = n; });
++      if (log) uiLog('info', (units[i].cap || units[i].id) + ' ' + (units[i].name || '') + ' → ' +
++        arr.length + ' 节 · 必修 ' + arr.filter(x => x.req).length + ' · 计分 ' + fmtD(units[i].dur));
++    }
++    units.filter(u => !u.req).forEach(u => {
++      Object.keys(nodes).forEach(k => { if (nodes[k].unit === u.id) nodes[k].req = false; });
++    });
++    ST.units = units.map(u => ({ id: u.id, cap: u.cap || '', name: u.name || '', req: !!u.req }));
++    ST.nodes = nodes;
++    POLL.total = POLL.unit = POLL.all = Date.now();
++    if (log) {
++      const st = doneStats();
++      uiLog('info', '完成标记 ' + st.by + ' · 已完成 ' + st.done + '/' + st.total + ' 节' +
++        (CFG.doneOnly ? ' · 只刷这 ' + st.done + ' 节' : ''));
++      if (CFG.doneOnly && !st.done) uiLog('warn', '「只刷已完成」开着，但本课一节都没完成 → 先关掉开关再跑');
++    }
++    saveSt();
++    return true;
++  }
++
++  /* ================================================================
++   * 2. 计划
++   * ================================================================ */
++  function fmtD(sec) {
++    sec = Math.max(0, Math.round(sec || 0));
++    const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
++    return h ? (h + ':' + String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0'))
++             : (m + ':' + String(s).padStart(2, '0'));
++  }
++  function fmtH(sec) {
++    if (!sec || sec <= 0) return '0';
++    const h = Math.floor(sec / 3600), m = Math.round((sec % 3600) / 60);
++    return h ? (h + 'h' + (m ? ' ' + m + 'm' : '')) : (m + 'm');
++  }
++  function targetSec() { return Math.max(0.5, Number(CFG.targetHours) || 20) * 3600; }
++  function reqList() { return Object.keys(ST.nodes).map(k => ST.nodes[k]).filter(n => n.req); }
++  /* 参与轮转的集合：开关关闭 = 全部必修；开启 = 只留平台已标记完成的 */
++  function planList() {
++    const all = reqList();
++    return CFG.doneOnly ? all.filter(n => n.done) : all;
++  }
++  function doneStats() {
++    const all = reqList(), done = all.filter(n => n.done);
++    const cnt = {};
++    done.forEach(n => { const k = n.dby || '?'; cnt[k] = (cnt[k] || 0) + 1; });
++    const top = Object.keys(cnt).sort((a, b) => cnt[b] - cnt[a])[0] || '-';
++    return { total: all.length, done: done.length, by: top, empty: !done.length };
++  }
++  function quotaSec() { return targetSec() / (planList().length || 1); }
++  function gapOf(n, q) { return (q == null ? quotaSec() : q) + (ST.extra || 0) - (n.dur || 0); }
++  function totalKnown() { return ST.total || 0; }
++  function sortedPlan() {
++    const plan = planList();
++    const q = targetSec() / (plan.length || 1);
++    return plan.slice().sort((a, b) => gapOf(b, q) - gapOf(a, q));
++  }
++
++  /* 章节分组：保持平台原始顺序（按 ord），不做缺口排序
++     章节节点偶尔没有 nodeId / name，这时用稳定 key 兜底，保证每章都有可点的标题行 */
++  function secsOf(arr, q) {
++    const quota = q == null ? quotaSec() : q;
++    const out = [], idx = {};
++    arr.forEach(n => {
++      let k = n.sec || (n.secName ? '~' + n.secName : '');
++      if (!k) k = out.length ? out[out.length - 1].id : '~0';   // 无标识就并到上一组，不另起空标题
++      if (!(k in idx)) {
++        idx[k] = out.length;
++        out.push({ id: k, name: n.secName || '', arr: [], got: 0, goal: 0, done: 0, skip: 0, flat: false });
++      }
++      const s = out[idx[k]];
++      s.arr.push(n);
++      s.got += n.dur || 0;
++      if (CFG.doneOnly && !n.done) { s.skip = (s.skip || 0) + 1; }
++      else {
++        s.goal += Math.round(quota);
++        if (gapOf(n, quota) <= 0) s.done++;
++      }
++    });
++    /* 整个单元都没有章节信息时才平铺，否则一律出标题行（可折叠） */
++    if (out.length === 1 && !out[0].name) out[0].flat = true;
++    return out;
++  }
++
++  /* 按单元分组：单元份额 = 每节目标 × 该单元必修节数 */
++  function unitGroups() {
++    const all = reqList();
++    const quota = targetSec() / ((CFG.doneOnly ? all.filter(n => n.done).length : all.length) || 1);
++    const map = {};
++    all.forEach(n => {
++      const u = n.unit || 'u0';
++      (map[u] = map[u] || []).push(n);
++    });
++    const order = (ST.units || []).map(u => u.id).filter(id => map[id] && map[id].length);
++    Object.keys(map).forEach(id => { if (order.indexOf(id) < 0) order.push(id); });
++    order.sort((a, b) => {
++      const ia = (ST.units || []).findIndex(u => u.id === a);
++      const ib = (ST.units || []).findIndex(u => u.id === b);
++      if (ia >= 0 && ib >= 0) return ia - ib;
++      return String(a).localeCompare(String(b));
++    });
++
++    return order.map(id => {
++      const meta = (ST.units || []).filter(u => u.id === id)[0] || { id: id, cap: id, name: '' };
++      const arr = map[id].slice().sort((a, b) => (a.ord || 0) - (b.ord || 0));
++      const got = arr.reduce((s, n) => s + (n.dur || 0), 0);
++      const list = CFG.doneOnly ? arr.filter(n => n.done) : arr;
++      return {
++        id: id,
++        cap: meta.cap || id,
++        name: meta.name || '',
++        arr: arr,
++        got: got,
++        goal: Math.round(quota) * list.length,
++        done: list.filter(n => gapOf(n, quota) <= 0).length,
++        plan: list.length,
++        skip: arr.length - list.length,
++        secs: secsOf(arr, quota),
++        hasCur: arr.some(n => n.id === ST.cur)
++      };
++    });
++  }
++
++  /* 平台顺序的扁平表：只用于日志里的 [i/N] 编号，跟界面显示一致 */
++  function flatPlan() {
++    const out = [];
++    unitGroups().forEach(g => g.secs.forEach(s => s.arr.forEach(n => out.push(n))));
++    return out;
++  }
++
++  /* ================================================================
++   * 3. 跳转节点
++   *    坑：pc.html 是单页应用。`LOC.href = 同一个URL换hash` 属于
++   *    同文档导航 —— 浏览器不重载、平台也不重渲染，结果就是「面板显示
++   *    已切到 u3g78，页面还停在上一个节点」。所以跳转必须换 document：
++   *    给 query 挂一次性 nonce，强制整页加载；加载完再用内容指纹自证。
++   * ================================================================ */
++  function stripNonce(u) {
++    return String(u || '')
++      .replace(/([?&])_ucr=[^&#]*/g, '$1')
++      .replace(/\?&+/g, '?')
++      .replace(/&&+/g, '&')
++      .replace(/[?&]+$/, '');
++  }
++  function withNonce(base) {
++    const b = stripNonce(String(base || '').split('#')[0]);
++    if (!b) return '';
++    /* 同一毫秒内连调两次也要不同，否则第二次不构成新导航 */
++    const n = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
++    return b + (b.indexOf('?') >= 0 ? '&' : '?') + '_ucr=' + n;
++  }
++  function nodeUrl(n) {
++    if (!n) return '';
++    const key = keyFromHash() || ST.key;
++    const path = n.path || n.id;
++    if (!key || !path) return '';
++    /* 键属于另一门课：拼出来的就是别人的播放页，宁可不跳 */
++    if (ST.keyCid && ST.cid && ST.keyCid !== ST.cid) return '';
++    const tail = '#/' + key + '/courseware/' + path;
++
++    /* 1) 已经在播放页里：优先沿用「现在这个地址」
++          —— 免得拿着上个壳（ucloud pc.html）或上个课的模板往错的地方跳。
++          pc.html 老壳要校验它 query 里的 courseResourceId 是本课。 */
++    const cur = playerBase();
++    if (cur) {
++      if (!isPcTpl(cur)) return cur + tail;
++      const q0 = (cur.match(/[?&]courseResourceId=(\d+)/) || [])[1];
++      if (!q0 || !ST.cid || q0 === ST.cid) return cur + tail;
++    }
++    /* 2) 不在播放页（课程详情/资源页）：用存下来的模板，同样校验归属 */
++    const tpl = stripNonce(ST.tpl || '');
++    if (tpl) {
++      const q = (tpl.match(/[?&]courseResourceId=(\d+)/) || [])[1];
++      if (!q || !ST.cid || q === ST.cid) return tpl + tail;
++    }
++    return '';
++  }
++  function curNodeId() {
++    const m = LOC.hash.match(/\/courseware\/(.+)$/);
++    if (!m) return '';
++    const seg = m[1].split('/');
++    return seg[seg.length - 1];
++  }
++
++  /* 页面内容指纹：整页重载后用它确认「内容真的换了」
++     h = 首屏正文前 600 字的散列，n = 参与散列的字符数（太短说明正文在
++     跨域 iframe 里，指纹不可靠，只用 hash 判断） */
++  function pageSig() {
++    try {
++      const box = D.querySelector('#app, #root, .pc-container, main') || D.body;
++      let t = '';
++      try { t = String(box.innerText || box.textContent || ''); } catch (e) { t = ''; }
++      t = t.replace(/\d{1,2}:\d{2}(:\d{2})?/g, '').replace(/\s+/g, ' ').trim().slice(0, 600);
++      const s = t + '|' + D.querySelectorAll('audio,video').length;
++      let h = 5381;
++      for (let i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0;
++      return { h: String(h), n: s.length };
++    } catch (e) { return { h: '', n: 0 }; }
++  }
++
++  /* 跳转分三级，从轻到重：
++     hash   —— 同一个播放页，只换 hash（ucontent 新壳的 Vue 路由能自己切）
++     reload —— 同地址换 hash 后强制重载（路由不响应时用）
++     nav    —— 换 query 带 nonce 整页导航（老壳 pc.html 只能这样）
++     第一级没生效由 checkNav 升级到下一级，不白挂 */
++  function gotoNode(n, hard) {
++    if (!n) return false;
++    const u = nodeUrl(n);
++    if (!u) return false;
++    const parts = u.split('#');
++    const base = stripNonce(parts[0]);
++    const hash = '#' + parts[1];
++    const curBase = stripNonce(String(LOC.href).split('#')[0]);
++    const sameDoc = !!base && base === curBase;
++    const sig = pageSig();
++    const prev = ST.nav && ST.nav.id === n.id ? (ST.nav.tries || 0) : 0;
++    const tries = prev + 1;
++    /* pc.html 老壳的 hash 导航不重渲染，必须带 nonce 整页导航；
++       新壳（ucontent 顶栏页）先试 hash，不行再由 checkNav 升级成 reload */
++    const mode = (sameDoc && !isPcTpl(curBase)) ? (hard ? 'reload' : 'hash') : 'nav';
++    ST.nav = { id: n.id, at: Date.now(), h: sig.h, n: sig.n, tries: tries, mode: mode };
++    saveSt();
++    uiLog('info', '跳转 ' + n.id + ' · ' +
++      (mode === 'hash' ? '同页换 hash' : mode === 'reload' ? '换 hash + 整页重载' : '整页导航') +
++      '（第 ' + tries + ' 次）');
++    setTimeout(() => {
++      try {
++        if (mode === 'hash') LOC.hash = hash;
++        else if (mode === 'reload') { LOC.hash = hash; LOC.reload(); }
++        else LOC.replace(withNonce(base) + hash);
++      } catch (e) {
++        try { LOC.href = base + hash; } catch (e2) {}
++      }
++    }, 200);
++    return true;
++  }
++
++  /* 跳转自证：14s 后检查地址 + 内容指纹，没到位就再刷，三次不行就停
++     不再「以为切了其实没切」地白挂 */
++  function abortRun(msg) {
++    ST.nav = null;
++    saveSt();
++    if (ST.run) stopRun(msg); else { uiLog('err', msg); render(); }
++  }
++  function checkNav() {
++    const nav = ST.nav;
++    if (!nav || !nav.id) return;
++    if (Date.now() - nav.at > 600000) { abortRun('跳转 ' + nav.id + ' 卡了 10 分钟没有结论，已停止'); return; }
++    if (Date.now() - nav.at < 14000) return;
++    if (D.readyState !== 'complete') return;      // 还在加载，等下一轮再判
++    const here = curNodeId();
++    const n = ST.nodes[nav.id];
++    const tries = nav.tries || 1;
++
++    if (here !== nav.id) {
++      /* 平台自己把地址改成了另一个已知节点（规范化路径 / 自动续学）：跟随它，
++         不要在这里硬顶 —— 学习记录是跟着播放器走的，不是跟着我们的 URL 走的 */
++      if (here && ST.nodes[here] && tries >= 2) {
++        ST.nav = null;
++        ST.cur = here;
++        saveSt();
++        uiLog('warn', '平台把地址改到了 ' + here + '，已跟随（不重试）');
++        return;
++      }
++      if (tries >= 3) { abortRun('跳转 ' + nav.id + ' 连续 3 次没到位（当前 ' + (here || '无') + '）'); return; }
++      if (!n) { ST.nav = null; saveSt(); return; }
++      if (!gotoNode(n, tries >= 2)) abortRun('缺少播放页地址，无法跳到 ' + nav.id);
++      return;
++    }
++
++    const sig = pageSig();
++    const reliable = nav.h && nav.n >= 120 && sig.n >= 120;
++    if (reliable && sig.h === nav.h) {
++      if (tries >= 3) {
++        abortRun('地址已是 ' + nav.id + ' 但页面内容没变化（连续 3 次）· 手动刷新一次再开');
++        return;
++      }
++      uiLog('warn', '地址对了但内容没换 → ' + (nav.mode === 'hash' ? '升级成整页重载' : '再整页重载一次'));
++      if (n && !gotoNode(n, true)) abortRun('缺少播放页地址，无法重载 ' + nav.id);
++      return;
++    }
++
++    ST.nav = null;
++    saveSt();
++    uiLog(reliable ? 'ok' : 'info', '位置已确认 ' + nav.id + (reliable ? ' · 内容已更新' : ' · 地址一致'));
++  }
++
++  /* ================================================================
++   * 4. 轮转主循环
++   * ================================================================ */
++  let tick = null;
++  let noHashAt = 0;
++
++  function startRun() {
++    if (!reqList().length) { uiLog('err', '还没有节点数据：先点「读取进度」'); return false; }
++    if (CFG.doneOnly) {
++      const p = planList();
++      if (!p.length) {
++        uiLog('err', '「只刷已完成」开着，但这门课没有已完成的节目：先关掉开关，或把节目做完再开');
++        return false;
++      }
++    }
++    if (!(ST.tpl || playerBase()) || !ST.key || (ST.keyCid && ST.cid && ST.keyCid !== ST.cid)) {
++      uiLog('err', '当前课程的播放页地址还没拿到：先点「去学习页」进一次本课学习页再开');
++      return false;
++    }
++    ST.run = true;
++    saveSt();
++    uiLog('ok', '启动 · ' + (CFG.doneOnly
++      ? '仅已完成 ' + planList().length + '/' + reqList().length + ' 节'
++      : '必修 ' + reqList().length + ' 节') +
++      ' · 每节 ' + fmtD(quotaSec()) +
++      ' · 还差 ' + fmtH(Math.max(0, targetSec() - totalKnown())));
++    loopStart();
++    startAwake();
++    return true;
++  }
++
++  function stopRun(msg) {
++    ST.run = false;
++    ST.due = 0;
++    saveSt();
++    loopStop();
++    stopAwake();
++    uiLog('warn', msg || '已停止');
++    render();
++  }
++
++  function nextNode() {
++    const list = sortedPlan();
++    if (!list.length) {
++      if (CFG.doneOnly) uiLog('err', '没有可刷的已完成节点，已停');
++      return null;
++    }
++    for (let i = 0; i < list.length; i++) {
++      const n = list[i];
++      if (n.id === ST.last && list.length > 1) continue;
++      if (gapOf(n) > 0) return n;
++    }
++    const gapTotal = targetSec() - totalKnown();
++    if (gapTotal > 0) {
++      const add = Math.max(600, Math.round(gapTotal / list.length));
++      ST.extra = (ST.extra || 0) + add;
++      saveSt();
++      uiLog('warn', '各节已达额度，总量还差 ' + fmtD(gapTotal) + ' → 每节追加 ' +
++        Math.round(add / 60) + ' 分钟额度，再来一轮');
++      return list.find(n => n.id !== ST.last) || list[0];
++    }
++    return null;
++  }
++
++  function stayFor(n) {
++    const gap = gapOf(n);
++    const cap = Math.max(120, (Number(CFG.stayMin) || 30) * 60);
++    if (gap <= 0) return 90;
++    return Math.round(Math.min(gap, cap));
++  }
++
++  async function verify(nodeId) {
++    const n = ST.nodes[nodeId];
++    if (!n) return 0;
++    const t = await loadTotal();
++    if (t) ST.total = t.total;
++    const arr = await loadUnit(n.unit);
++    const got = arr.filter(x => x.id === nodeId)[0];
++    let d = 0;
++    if (got) {
++      d = got.dur - (n.dur || 0);
++      n.dur = got.dur;
++      if (typeof got.done === 'boolean') n.done = got.done;
++    }
++    saveSt();
++    return d;
++  }
++
++  /* 实时刷新：总量 20s 一次 / 当前单元 60s 一次 / 全量 5min 一次
++     接口很轻，但不要每个 tick 都全量拉（7 个请求） */
++  let polling = false;
++  async function pollData(force) {
++    if (polling) return;
++    const now = Date.now();
++    const needTotal = force || now - POLL.total > 20000;
++    const needUnit = force || now - POLL.unit > 60000;
++    const needAll = now - POLL.all > 300000;
++    if (!needTotal && !needUnit && !needAll) return;
++
++    polling = true;
++    try {
++      if (needAll) {
++        POLL.all = POLL.total = POLL.unit = now;
++        await loadAll(false);
++      } else {
++        if (needTotal) {
++          POLL.total = now;
++          const t = await loadTotal();
++          if (t) ST.total = t.total;
++        }
++        if (needUnit) {
++          POLL.unit = now;
++          const n = ST.nodes[ST.cur];
++          if (n) {
++            const arr = await loadUnit(n.unit);
++            arr.forEach(x => {
++              const q = ST.nodes[x.id];
++              if (!q) return;
++              q.dur = x.dur;
++              if (typeof x.done === 'boolean') q.done = x.done;
++            });
++          }
++        }
++      }
++      pushSample(ST.total);
++      saveSt();
++      render();
++    } catch (e) {} finally { polling = false; }
++  }
++
++  /* 实测倍率：1.0x = 挂 1 分钟记 1 分钟
++     用滚动窗口（最长 3 分钟）算首尾差值，平台按分钟结算也能被抹平，不需要手动触发
++     采样点落本地，整页跳转切节后倍率不会归零重测 */
++  let busy = false;
++  const SAMP = (() => {
++    const s = store.get('samp', []);
++    const now = Date.now();
++    return (Array.isArray(s) ? s : []).filter(x => x && x.t > now - 180000).slice(-24);
++  })();
++  function pushSample(v) {
++    const t = Date.now();
++    const last = SAMP[SAMP.length - 1];
++    if (last && last.v === v && t - last.t < 20000) return;   // 20s 内同值不重复记
++    SAMP.push({ t: t, v: v });
++    while (SAMP.length > 2 && SAMP[0].t < t - 180000) SAMP.shift();
++    store.set('samp', SAMP);
++  }
++  function rateX() {
++    if (SAMP.length < 2) return 0;
++    const a = SAMP[0], b = SAMP[SAMP.length - 1];
++    const dt = (b.t - a.t) / 1000;
++    if (dt < 25) return 0;
++    const d = b.v - a.v;
++    return d > 0 ? d / dt : 0;
++  }
++  /* 未开跑时也自动测：只拉总量，25 秒一次 */
++  async function autoRate() {
++    if (ST.run) return;                       // 跑起来由 pollData 负责采样
++    if (!reqList().length) return;
++    if (Date.now() - POLL.total > 25000) {
++      const t = await loadTotal();
++      if (t) { ST.total = t.total; POLL.total = Date.now(); }
++    }
++    pushSample(ST.total);
++    render();
++  }
++  /* 倍率掉下去自动补救 + 提醒，不用点按钮 */
++  let lastWarnAt = 0;
++  function autoGuard() {
++    if (!ST.run) return;
++    const x = rateX();
++    if (!x || x >= 0.85) return;
++    keepPlaying();
++    if (Date.now() - lastWarnAt < 300000) return;
++    lastWarnAt = Date.now();
++    const ms = D.querySelectorAll('audio,video').length;
++    uiLog('warn', '倍率 ' + x.toFixed(2) + 'x 偏低：' +
++      (D.visibilityState !== 'visible' ? '窗口不可见，切到前台' :
++        (ms ? '已自动拉起媒体播放' : '此页无音频，靠停留计时')) + ' · 前台可见可回到 1.0x');
++  }
++  function etaSec() {
++    const need = targetSec() - totalKnown();
++    if (need <= 0) return 0;
++    const x = rateX();
++    return x > 0.05 ? need / x : -1;   // -1 = 还没测出速率
++  }
++
++  function loopStart() { if (tick) return; tick = setInterval(onTick, 5000); onTick(); }
++  function loopStop() { if (tick) { clearInterval(tick); tick = null; } }
++
++  async function onTick() {
++    if (busy || !ST.run) return;
++    busy = true;
++    try {
++      /* 跳转自证优先：没确认到位之前不做任何结算，避免白挂 */
++      checkNav();
++      if (ST.nav) return;
++      if (!ST.run) return;
++
++      if (CFG.stopAtGoal && totalKnown() >= targetSec()) {
++        stopRun('已达目标 ' + CFG.targetHours + 'h（当前 ' + fmtD(totalKnown()) + '），自动停止');
++        return;
++      }
++      const here = curNodeId();
++      if (!here) {
++        /* 没有 courseware hash：多半被踢回登录页/课程页，静默挂着等于白挂 */
++        if (!noHashAt) noHashAt = Date.now();
++        else if (Date.now() - noHashAt > 90000) {
++          noHashAt = Date.now();
++          uiLog('err', '当前页没有节点地址（' + LOC.host + '）· 可能已掉登录，确认后再开');
++        }
++        return;
++      }
++      noHashAt = 0;
++
++      const waiting = ST.cur && here === ST.cur && ST.due > Date.now();
++      if (ST.cur && here !== ST.cur && ST.due > Date.now()) {
++        const back = ST.nodes[ST.cur];
++        if (back) { gotoNode(back); return; }
++      }
++      if (waiting) {
++        await pollData();
++        autoGuard();
++        render();
++        return;
++      }
++      await advance(here);
++    } finally {
++      busy = false;
++    }
++  }
++
++  async function advance(here) {
++    if (ST.cur && (!here || here === ST.cur)) {
++      const d = await verify(ST.cur);
++      const n = ST.nodes[ST.cur];
++      uiLog(d > 0 ? 'ok' : 'warn', (n ? n.id : ST.cur) + ' 本节 +' + fmtD(d) + ' → ' +
++        fmtD(n ? n.dur : 0) + ' / ' + fmtD(quotaSec()) + ' · 总量 ' + fmtD(totalKnown()));
++    }
++
++    if (CFG.stopAtGoal && totalKnown() >= targetSec()) {
++      stopRun('已达目标 ' + CFG.targetHours + 'h（当前 ' + fmtD(totalKnown()) + '），自动停止');
++      return;
++    }
++
++    const n = nextNode();
++    if (!n) { stopRun('所有必修都到额度了 · 总量 ' + fmtD(totalKnown())); return; }
++
++    const stay = stayFor(n);
++    ST.cur = n.id;
++    ST.last = n.id;
++    ST.due = Date.now() + stay * 1000;
++    saveSt();
++
++    const fp = flatPlan();
++    const idx = fp.map(x => x.id).indexOf(n.id) + 1;
++    uiLog('info', '[' + (idx || '?') + '/' + fp.length + '] ' + n.id +
++      (n.name ? '「' + (n.secName ? n.secName + ' / ' : '') + n.name + '」' : '') +
++      ' 停留 ' + Math.round(stay / 60) + ' 分 · 缺口 ' +
++      fmtD(Math.max(0, gapOf(n))));
++
++    if (here !== n.id) {
++      if (!gotoNode(n)) stopRun('跳转失败：缺少学习页地址');
++      return;
++    }
++    render();
++  }
++
++
++  /* ================================================================
++   * 5. 与助手工作台对接：日志 / 状态快照 / 动作
++   *    （原脚本的自建面板、拖拽、按钮绑定全部移除，改由工作台 Tab 驱动）
++   * ================================================================ */
++  let onChange = typeof options.onChange === 'function' ? options.onChange : null;
++  function setOnChange(fn) { onChange = typeof fn === 'function' ? fn : null; }
++  function uiLog(level, msg) {
++    const tag = '[刷时长] ' + String(msg == null ? '' : msg);
++    try {
++      const fn = level === 'ok' ? logger.success
++        : level === 'warn' ? logger.warn
++        : level === 'err' ? logger.error
++        : logger.info;
++      if (typeof fn === 'function') fn.call(logger, tag);
++      else if (typeof logger.info === 'function') logger.info(tag);
++    } catch (e) {}
++  }
++
++  let notifyScheduled = false;
++  function render() {
++    if (typeof onChange !== 'function' || notifyScheduled) return;
++    notifyScheduled = true;
++    const run = () => { notifyScheduled = false; try { onChange(snapshot()); } catch (e) {} };
++    try {
++      if (typeof queueMicrotask === 'function') queueMicrotask(run);
++      else setTimeout(run, 0);
++    } catch (e) { notifyScheduled = false; }
++  }
++
++  function logTail() {
++    try {
++      const rows = Array.isArray(logger.entries) ? logger.entries : [];
++      if (!rows.length) return '';
++      return rows.slice(-80).map(e => (e && e.time ? e.time + ' ' : '') + (e && e.message ? e.message : '')).join('\n');
++    } catch (e) { return ''; }
++  }
++  function copy(txt) {
++    try {
++      const nav = W.navigator;
++      if (nav && nav.clipboard && typeof nav.clipboard.writeText === 'function') {
++        nav.clipboard.writeText(String(txt == null ? '' : txt)).then(
++          () => uiLog('ok', '诊断已复制'),
++          () => uiLog('warn', '复制失败：请展开日志 Tab 手动复制')
++        );
++        return;
++      }
++    } catch (e) {}
++    uiLog('warn', '复制失败：当前环境不支持剪贴板');
++  }
++
++  /* 测速详情：倍率是后台自动采的，这里只把窗口数据摊开给人看 */
++  function speedCheck() {
++    const ms = Array.from(D.querySelectorAll('audio,video'));
++    const playing = ms.filter(m => !m.paused && !m.ended && m.currentTime > 0);
++    const vis = D.visibilityState;
++    const x = rateX();
++    const a = SAMP[0], b = SAMP[SAMP.length - 1];
++    if (!a || !b || SAMP.length < 2) {
++      uiLog('info', '正在自动测速：再等 30 秒左右出结果（面板上的倍率会自己动）');
++    } else {
++      uiLog('info', '窗口 ' + Math.round((b.t - a.t) / 1000) + 's · 总量 ' + fmtD(a.v) + ' → ' + fmtD(b.v) +
++        ' · 实测 ' + (x ? x.toFixed(2) + 'x' : '0.00x'));
++    }
++    uiLog('info', '媒体 ' + ms.length + ' 个 · 播放中 ' + playing.length + ' · 页面 ' + vis);
++    if (!ms.length) uiLog('warn', '这个节点没有音频/视频：只有纯图文页，倍率靠页面停留维持');
++    else if (!playing.length) uiLog('warn', '媒体已暂停，已自动尝试拉起');
++    if (vis !== 'visible') uiLog('warn', '窗口不可见：切到前台或还原窗口，否则倍率会掉一半');
++    else if (x >= 0.85) uiLog('ok', '倍率正常，不用管它');
++  }
++
++  function toggleRun() {
++    if (ST.run) { stopRun('手动停止'); return true; }
++    return startRun();
++  }
++
++  async function readProgress() {
++    uiLog('info', '读取课程进度…（当前页 ' + LOC.pathname + '）');
++    try {
++      /* 每次点读都重新认课：单页应用里这个实例可能是上一门课启动的 */
++      const r = await resolveCourse(true);
++      adoptCourse(r);
++      uiLog('info', '识别课程 id=' + (ST.cid || '无') + (r && r.total >= 0 ? ' · 必修 ' + fmtD(r.total) : ''));
++      if (await loadAll(true)) {
++        uiLog('ok', '必修 ' + reqList().length + ' 节 · 计分 ' + fmtD(totalKnown()) +
++          ' / ' + CFG.targetHours + 'h · 每节目标 ' + fmtD(quotaSec()));
++        return { ok: true };
++      }
++      return { ok: false, error: '拿不到学习记录：确认已登录，并在课程页打开过「学习记录」' };
++    } catch (e) {
++      const msg = e && e.message ? e.message : String(e);
++      uiLog('err', '读取失败: ' + msg);
++      return { ok: false, error: msg };
++    } finally {
++      render();
++    }
++  }
++
++  async function openStudyPage() {
++    /* 站在课程详情/资源页时，平台自己的「继续学习」一定带对课程，优先点它；
++       只有已经在本课播放页里，才用 hash 拼节点地址 */
++    const onPlayer = !!tplFromUrl() || !!keyFromHash();
++    if (!onPlayer) {
++      try { adoptCourse(await resolveCourse(true)); } catch (e) {}
++      const b = continueBtn();
++      if (b) {
++        uiLog('info', '点页面「' + b.text + '」进入本课学习页');
++        b.el.click();
++        render();
++        return true;
++      }
++      uiLog('warn', '本页没有「继续学习」按钮：先手动进入要刷的那门课的学习页');
++      render();
++      return false;
++    }
++    const n = (ST.run && ST.nodes[ST.cur]) ? ST.nodes[ST.cur] : sortedPlan()[0];
++    if (!n) { uiLog('warn', '先「读取进度」'); render(); return false; }
++    if (gotoNode(n)) { render(); return true; }
++    const b2 = continueBtn();
++    if (b2) { uiLog('info', '点「' + b2.text + '」进入学习页'); b2.el.click(); render(); return true; }
++    uiLog('warn', '没拿到本课播放页地址（缺 course-v* 键）：手动点一次「继续学习」');
++    render();
++    return false;
++  }
++
++  function diagnose() {
++    const ds = doneStats();
++    const head = 'VER=' + TIMER_VERSION + ' TOTAL=' + fmtD(totalKnown()) + ' QUOTA=' + fmtD(quotaSec()) +
++      ' REQ=' + reqList().length + ' RUN=' + ST.run + ' RATE=' + rateX().toFixed(2) + 'x' +
++      ' DONEON=' + (CFG.doneOnly ? 1 : 0) + ' PLAN=' + planList().length + ' DONE=' + ds.done + '/' + ds.total +
++      ' DONEBY=' + ds.by +
++      ' ETA=' + fmtH(etaSec()) + ' CUR=' + (ST.cur || '-') + ' HASH=' + (curNodeId() || '-') +
++      ' CID=' + (ST.cid || '-') + ' KEYC=' + (ST.keyCid || '-') + ' KEY=' + (ST.key ? ST.key.slice(0, 24) : '-') +
++      ' NAV=' + (ST.nav ? (ST.nav.id + '@' + ST.nav.tries + '/' + (ST.nav.mode || '-')) : '-') +
++      ' TPL=' + ((ST.tpl || playerBase()) ? 'ok' : '无') +
++      ' IDLE=' + IDLE.hits + ' SIG=' + pageSig().n;
++    copy(head + '\n--- log ---\n' + logTail());
++    return head;
++  }
++
++  function setNumber(key, value, min, max) {
++    let v = Number(value);
++    if (!isFinite(v) || v <= 0) v = CFG[key];
++    v = Math.min(max, Math.max(min, v));
++    CFG[key] = v;
++    saveCfg();
++    render();
++    return v;
++  }
++
++  function setDoneOnly(on) {
++    if (on) {
++      const st = doneStats();
++      if (!st.total) {
++        uiLog('warn', '已开启，但还没读到节点：先点「读取进度」，本课若没有已完成节目会自动关掉');
++      } else if (!st.done) {
++        uiLog('err', '开不了：这门课还没有已完成的节目（先「读取进度」，或把节目做完）');
++        on = false;
++      } else {
++        uiLog('ok', '已开启「只刷已完成」· ' + st.done + '/' + st.total + ' 节 · 判定依据 ' + st.by +
++          ' · 每节目标 ' + fmtD(targetSec() / st.done));
++        if (ST.run) uiLog('info', '正在跑：从下一个节点起按新集合挑，未完成的不会再去');
++      }
++    } else {
++      uiLog('info', '已关闭「只刷已完成」· 恢复全部必修');
++    }
++    CFG.doneOnly = on;
++    saveCfg();
++    ST.extra = 0;
++    saveSt();
++    render();
++    return on;
++  }
++
++  function setFlag(key, value) {
++    if (key === 'doneOnly') return setDoneOnly(!!value);
++    CFG[key] = !!value;
++    saveCfg();
++    if (key === 'autoPlay' && CFG.autoPlay) keepPlaying();
++    render();
++    return CFG[key];
++  }
++
++  function snapshot() {
++    const tot = totalKnown(), tgt = targetSec(), x = rateX(), quota = quotaSec();
++    const cur = ST.cur ? ST.nodes[ST.cur] : null;
++    let line = '';
++    let curLeft = 0;
++    if (ST.run) {
++      curLeft = Math.max(0, Math.round((ST.due - Date.now()) / 1000));
++      const g = cur ? unitGroups().filter(g2 => g2.id === cur.unit)[0] : null;
++      const seg = [g ? g.cap : '', cur ? (cur.secName || '') : '', cur ? (cur.name || cur.id) : (ST.cur || '?')]
++        .filter(Boolean).join(' · ');
++      const pos = curNodeId();
++      const flag = ST.nav ? ' · 落位校验中'
++        : (pos && ST.cur && pos !== ST.cur ? ' · 实际在 ' + pos + '（不符）' : '');
++      line = seg + ' · ' + curLeft + 's 后切下一节' + flag +
++        ' · 总 ' + fmtD(tot) + ' / ' + CFG.targetHours + 'h';
++    } else if (!reqList().length) {
++      line = '点「读取进度」拉取每节必修已学时长';
++    } else {
++      const plan = planList();
++      const miss = plan.filter(n => gapOf(n, quota) > 0).length;
++      line = (CFG.doneOnly
++          ? '仅已完成 ' + plan.length + '/' + reqList().length + ' 节 · 未满 ' + miss + ' 节'
++          : '必修 ' + reqList().length + ' 节 · 未满 ' + miss + ' 节') +
++        ' · 每节目标 ' + fmtD(quota) + ' · 还差 ' + fmtH(Math.max(0, tgt - tot));
++    }
++    let groups = [];
++    try {
++      groups = unitGroups().map(g => ({
++        id: g.id, cap: g.cap, name: g.name, got: g.got, goal: g.goal,
++        done: g.done, plan: g.plan, skip: g.skip, hasCur: g.hasCur,
++        secs: g.secs.map(s => ({
++          id: s.id, name: s.name, got: s.got, goal: s.goal, done: s.done, skip: s.skip, flat: s.flat,
++          arr: s.arr.map(n => ({
++            id: n.id, name: n.name, secName: n.secName, dur: n.dur, gap: gapOf(n, quota),
++            quota, done: !!n.done, skip: !!CFG.doneOnly && !n.done, isCur: n.id === ST.cur
++          }))
++        }))
++      }));
++    } catch (e) { groups = []; }
++    return {
++      version: TIMER_VERSION,
++      run: !!ST.run,
++      cur: ST.cur,
++      curName: cur ? (cur.name || cur.id) : '',
++      curLeft,
++      total: tot,
++      sec: tot,
++      goal: tgt,
++      goalHours: CFG.targetHours,
++      goalText: CFG.targetHours + 'h',
++      rate: x,
++      rateText: x > 0 ? x.toFixed(2) + 'x' : (SAMP.length > 1 ? '0.00x' : '测速中'),
++      eta: etaSec(),
++      quota,
++      reqCount: reqList().length,
++      planCount: planList().length,
++      done: doneStats(),
++      line,
++      groups,
++      cfg: {
++        targetHours: CFG.targetHours,
++        stayMin: CFG.stayMin,
++        stopAtGoal: !!CFG.stopAtGoal,
++        autoResume: !!CFG.autoResume,
++        autoPlay: !!CFG.autoPlay,
++        doneOnly: !!CFG.doneOnly
++      },
++      idleHits: IDLE.hits,
++      nav: ST.nav ? ST.nav.id : '',
++      cid: ST.cid,
++      key: ST.key,
++      tplOk: !!(ST.tpl || playerBase()),
++      updatedAt: POLL.total || 0,
++      curNodeId: curNodeId()
++    };
++  }
++
++  function dispose() {
++    try { loopStop(); } catch (e) {}
++    try { stopAwake(); } catch (e) {}
++    while (bootTimers.length) {
++      const id = bootTimers.pop();
++      try { clearInterval(id); clearTimeout(id); } catch (e) {}
++    }
++  }
++
++
++  /* ================================================================
++   * 6. 满速保活
++   *    实测：媒体在播 + 窗口可见 = 1.0x；媒体暂停 ≈0.68x；后台 ≈0
++   * ================================================================ */
++  let playTimer = null;
++  function keepPlaying() {
++    if (!CFG.autoPlay) return;
++    let ms = [];
++    try { ms = Array.from(D.querySelectorAll('audio,video')); } catch (e) { return; }
++    if (!ms.length) return;
++    if (ms.some(m => !m.paused && !m.ended)) return;
++    for (let i = 0; i < ms.length; i++) {
++      const m = ms[i];
++      if (m.ended) continue;
++      try {
++        const pr = m.play();
++        if (pr && pr.catch) pr.catch(() => { try { m.muted = true; m.play().catch(() => {}); } catch (e) {} });
++        return;
++      } catch (e) {}
++    }
++  }
++  function startAutoPlay() {
++    if (playTimer) return;
++    playTimer = setInterval(keepPlaying, 9000);
++    awakeTimers.push(setTimeout(keepPlaying, 2500));
++  }
++  function stopAutoPlay() {
++    if (playTimer) { clearInterval(playTimer); playTimer = null; }
++  }
++
++  /* ---- 反空闲：平台会弹「长时间未操作」，不点时计时直接停 ----
++     两层保障：
++     1) 每 12s 往 document / window / 同源 iframe 里派发一次输入事件，
++        让平台的 idle 计时器一直被重置（不使用 click，避免误触发跳转）
++     2) 每 6s 扫一次弹窗，命中「长时间未操作」就自动点掉确定/继续 */
++  const IDLE_RE = /长时间未操作|长时间没有操作|长时间无操作|超时未操作|是否继续学习|继续学习吗|请点确定继续|继续使用|确认继续/;
++  const OK_RE = /^(确定|确认|继续|继续学习|继续观看|继续播放|继续使用|好的|知道了|我知道了|仍要继续|我还在|还在|是|是的)$/;
++  const OK_SAFE = /^(确定|确认|继续|继续学习|继续使用|我还在|好的|知道了)$/;
++  const IDLE = { hits: 0, at: 0, since: 0, lastReload: 0 };
++
++  /* 递归收集所有可访问的 document（含嵌套 iframe）；跨域的跳过 */
++  function docsAll() {
++    const out = [], seen = [];
++    (function walk(d, depth) {
++      if (!d || depth > 3 || seen.indexOf(d) >= 0) return;
++      seen.push(d);
++      out.push(d);
++      let fs = [];
++      try { fs = d.querySelectorAll('iframe,frame'); } catch (e) { return; }
++      for (let i = 0; i < fs.length; i++) {
++        let cd = null;
++        try { cd = fs[i].contentDocument; } catch (e) { cd = null; }
++        if (cd && cd.body) walk(cd, depth + 1);
++      }
++    })(D, 0);
++    return out;
++  }
++  function isVis(el) {
++    try {
++      const r = el.getBoundingClientRect();
++      if (r.width < 2 || r.height < 2) return false;
++      if (r.bottom < -200 || r.top > (W.innerHeight || 900) + 200) return false;
++      const s = W.getComputedStyle(el);
++      return s.display !== 'none' && s.visibility !== 'hidden' && Number(s.opacity || 1) > 0.05;
++    } catch (e) { return false; }
++  }
++  function txtOf(el) {
++    try { return String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim(); } catch (e) { return ''; }
++  }
++
++  /* 完整指针序列：很多组件只认 mousedown/mouseup，单发 .click() 不生效 */
++  function clickEl(el) {
++    if (!el) return false;
++    const doc = el.ownerDocument || D;
++    const w = doc.defaultView || W;
++    let cx = 0, cy = 0, r = null;
++    try { r = el.getBoundingClientRect(); } catch (e) {}
++    if (r) { cx = r.left + r.width / 2; cy = r.top + r.height / 2; }
++    const fire = (type, Ctor, extra) => {
++      try {
++        el.dispatchEvent(new (Ctor || w.MouseEvent)(type, Object.assign({
++          bubbles: true, cancelable: true, view: w, clientX: cx, clientY: cy,
++          button: 0, buttons: 1, detail: 1
++        }, extra || {})));
++      } catch (e) {}
++    };
++    fire('pointerover', w.PointerEvent);
++    fire('mouseover', w.MouseEvent);
++    fire('pointerdown', w.PointerEvent);
++    fire('mousedown', w.MouseEvent);
++    fire('pointerup', w.PointerEvent, { buttons: 0 });
++    fire('mouseup', w.MouseEvent, { buttons: 0 });
++    try { el.click(); } catch (e) {}
++    return true;
++  }
++
++  function pulse() {
++    docsAll().forEach(doc => {
++      const w = doc.defaultView || W;
++      const x = 80 + Math.random() * 500, y = 80 + Math.random() * 360;
++      /* 只在 body 派发：bubbles=true 会冒泡到 html / document / window */
++      const targets = [doc.body || doc.documentElement || doc].filter(Boolean);
++      const fire = (el, type, Ctor, extra) => {
++        try {
++          if (!Ctor) return;
++          el.dispatchEvent(new Ctor(type, Object.assign(
++            { bubbles: true, cancelable: true, view: w, clientX: x, clientY: y }, extra || {})));
++        } catch (e) {}
++      };
++      targets.forEach(el => {
++        fire(el, 'mousemove', w.MouseEvent);
++        fire(el, 'mouseover', w.MouseEvent);
++        fire(el, 'pointermove', w.PointerEvent || w.MouseEvent);
++        fire(el, 'pointerdown', w.PointerEvent || w.MouseEvent);
++        fire(el, 'pointerup', w.PointerEvent || w.MouseEvent, { buttons: 0 });
++      });
++      try { doc.dispatchEvent(new (w.WheelEvent || w.MouseEvent)('wheel', { bubbles: true, deltaY: 1 })); } catch (e) {}
++      try { w.dispatchEvent(new (w.Event || Event)('scroll')); } catch (e) {}
++      try { w.dispatchEvent(new (w.Event || Event)('focus')); } catch (e) {}
++      try {
++        doc.dispatchEvent(new (w.KeyboardEvent || w.Event)('keydown',
++          { bubbles: true, key: 'Shift', code: 'ShiftLeft', keyCode: 16, which: 16 }));
++      } catch (e) {}
++    });
++  }
++
++  /* 找出「弹窗」容器：class 只是线索，真正靠文本定位，
++     所以没有 dialog/modal 类名的裸 div、以及同源 iframe 里的弹窗都能抓到 */
++  function idleBoxes(doc) {
++    const out = [];
++    /* 预检：整页没有空闲弹窗关键词时直接返回，避免每 3s 遍历几千个文本节点 */
++    try {
++      if (!doc.body || !IDLE_RE.test(String(doc.body.textContent || ''))) return out;
++    } catch (e) {}
++    const push = el => { if (el && out.indexOf(el) < 0 && out.length < 8) out.push(el); };
++    const OK_SEL = 'button,a,[role=button],[class*=btn],[class*=Btn],[class*=button],[class*=Button]';
++
++    try {
++      Array.prototype.forEach.call(doc.querySelectorAll(
++        '[role=dialog],[role=alertdialog],[class*=dialog],[class*=Dialog],[class*=modal],[class*=Modal],' +
++        '[class*=confirm],[class*=Confirm],[class*=popup],[class*=Popup],[class*=message],[class*=notice]'),
++        el => { const t = txtOf(el); if (t && t.length < 600 && IDLE_RE.test(t)) push(el); });
++    } catch (e) {}
++
++    /* 文本节点向上爬到「刚好包住确定按钮」的那一层 */
++    try {
++      const tw = doc.createTreeWalker(doc.body, 4, null);
++      let node, guard = 0;
++      while ((node = tw.nextNode()) && guard++ < 5000) {
++        const s = String(node.nodeValue || '').trim();
++        if (s.length < 6 || !IDLE_RE.test(s)) continue;
++        let el = node.parentElement, up = 0;
++        while (el && up < 9) {
++          const t = txtOf(el);
++          if (t.length > 600) break;
++          let hasOk = false;
++          try {
++            hasOk = Array.prototype.some.call(el.querySelectorAll(OK_SEL),
++              x => OK_RE.test(txtOf(x)) && isVis(x));
++          } catch (e) {}
++          if (hasOk) { push(el); break; }
++          el = el.parentElement; up++;
++        }
++      }
++    } catch (e) {}
++    return out;
++  }
++
++  function dismissIdle() {
++    let hit = 0, seen = '';
++    const docs = docsAll();
++
++    docs.forEach(doc => {
++      if (hit >= 3) return;
++      idleBoxes(doc).forEach(box => {
++        if (hit >= 3) return;
++        let btns = [];
++        try {
++          btns = Array.prototype.filter.call(
++            box.querySelectorAll('button,a,[role=button],[class*=btn],[class*=Btn],[class*=button]'), isVis);
++        } catch (e) {}
++        let ok = btns.filter(x => OK_SAFE.test(txtOf(x)))[0] ||
++                 btns.filter(x => OK_RE.test(txtOf(x)))[0];
++        if (!ok) {
++          try {
++            ok = Array.prototype.filter.call(box.querySelectorAll('*'),
++              x => x.children.length === 0 && isVis(x) &&
++                /^(确定|确认|继续|继续学习|继续使用)$/.test(txtOf(x)))[0];
++          } catch (e) {}
++        }
++        if (ok) {
++          clickEl(ok);
++          hit++;
++          seen = txtOf(box).slice(0, 36);
++        }
++      });
++    });
++
++    /* 兜底：弹窗结构再怪，只要页面里同时有 idle 文案和「确定」，就点它 */
++    if (!hit) {
++      for (let i = 0; i < docs.length; i++) {
++        const doc = docs[i];
++        if (!IDLE_RE.test(txtOf(doc.body))) continue;
++        let cand = [];
++        try {
++          cand = Array.prototype.filter.call(
++            doc.querySelectorAll('button,a,[role=button],[class*=btn],[class*=Btn],[class*=button]'),
++            x => OK_SAFE.test(txtOf(x)) && isVis(x));
++        } catch (e) {}
++        if (cand.length) {
++          clickEl(cand[cand.length - 1]);
++          hit++;
++          seen = 'fallback';
++          break;
++        }
++      }
++    }
++
++    if (hit) {
++      IDLE.hits++;
++      IDLE.at = Date.now();
++      IDLE.since = 0;
++      uiLog('warn', '「长时间未操作」已自动点掉（' + (seen || '?') + '）· 累计 ' + IDLE.hits + ' 次');
++      keepPlaying();
++      pulse();
++      return hit;
++    }
++
++    /* 点不掉就一直挂着：超过 18 秒整页重载当前节点，直接跳出空闲判定。
++       平台在离开节点时才落库，重载同一节点不会丢时长。
++       判定必须同时满足「有 idle 文案」+「有可见的确定按钮」，避免正文里出现
++       「继续学习」四个字就被当成弹窗，造成无谓重载。 */
++    const still = docs.some(d => {
++      if (!IDLE_RE.test(txtOf(d.body))) return false;
++      try {
++        return Array.prototype.some.call(
++          d.querySelectorAll('button,a,[role=button],[class*=btn],[class*=Btn],[class*=button]'),
++          x => OK_SAFE.test(txtOf(x)) && isVis(x));
++      } catch (e) { return false; }
++    });
++    if (!still) { IDLE.since = 0; return 0; }
++    if (!IDLE.since) { IDLE.since = Date.now(); return 0; }
++
++    const alive = Math.round((Date.now() - IDLE.since) / 1000);
++    if (alive >= 18 && Date.now() - IDLE.lastReload > 60000) {
++      IDLE.lastReload = Date.now();
++      IDLE.at = Date.now();
++      uiLog('warn', '弹窗点了不消失（' + alive + 's）→ 整页重载当前节点');
++      const n = ST.cur ? ST.nodes[ST.cur] : null;
++      if (n && gotoNode(n)) return 0;
++      try { LOC.reload(); } catch (e) {}
++    }
++    return 0;
++  }
++
++  /* document.hidden / visibilityState 已由助手 installBackgroundGuard 统一伪造并拦截
++     visibilitychange / blur / pagehide，这里只做反空闲脉冲、弹窗清理与媒体保活 */
++  function startAwake() {
++    if (awakeOn) return;
++    awakeOn = true;
++    awakeTimers.push(setInterval(() => { try { pulse(); } catch (e) {} }, 8000));
++    awakeTimers.push(setInterval(() => { try { dismissIdle(); } catch (e) {} }, 3000));
++    awakeTimers.push(setTimeout(() => { try { dismissIdle(); } catch (e) {} }, 1500));
++    startAutoPlay();
++  }
++  function stopAwake() {
++    awakeOn = false;
++    while (awakeTimers.length) {
++      const id = awakeTimers.pop();
++      clearInterval(id);
++      clearTimeout(id);
++    }
++    stopAutoPlay();
++  }
++
++  /* ================================================================
++   * 7. 启动
++   * ================================================================ */
++  async function boot() {
++    try {
++      /* 先认课再读数据：不认课就会沿用上一门课的 cid/key（v14.0.1 的 bug） */
++      const r = await resolveCourse(true);
++      if (r && r.cid) {
++        const was = ST.cid;
++        adoptCourse(r);
++        uiLog('info', '课程 ' + ST.cid + (r.total >= 0 ? ' · 必修 ' + fmtD(r.total) : '') +
++          (was && was !== ST.cid ? ' · 从 ' + was + ' 切换' : '') +
++          (ST.key ? '' : ' · 本页无 course-v* 键'));
++      } else {
++        uiLog('warn', '没认出当前课程（' + LOC.pathname + '）：确认已登录并在课程页');
++      }
++      saveSt();
++    } catch (e) { console.error('boot init fail', e); uiLog('err', '初始化异常: ' + e.message); }
++
++    const here = curNodeId();
++    uiLog('info', '刷时长模块已就绪 · v' + TIMER_VERSION + ' · ' + LOC.host +
++      (here ? ' · 节点 ' + here : '') + (ST.total ? ' · 已知 ' + fmtD(ST.total) : ''));
++    if (ST.total) render();
++
++    /* 上次跳转还没确认到位：这次加载完继续校验 */
++    if (ST.nav && ST.nav.id) {
++      uiLog('info', '上次跳转 ' + ST.nav.id + ' 待确认，开始校验位置');
++      trackTimeout(() => { try { checkNav(); } catch (e) {} }, 9000);
++    }
++
++    if (ST.run && CFG.autoResume) {
++      if (here && ST.cur && here !== ST.cur && ST.due > Date.now()) {
++        const n = ST.nodes[ST.cur];
++        uiLog('info', '不在目标节点，跳回 ' + ST.cur);
++        if (n) { gotoNode(n); return; }
++      }
++      uiLog('ok', '续跑 · 当前 ' + (here || ST.cur) + ' · 停留剩 ' +
++        Math.max(0, Math.round((ST.due - Date.now()) / 1000)) + 's');
++      loopStart();
++      startAwake();
++    } else {
++      if (await loadAll(false)) {
++        uiLog('info', '已读取：必修 ' + reqList().length + ' 节 · 计分 ' + fmtD(totalKnown()) +
++          (ST.tpl ? '' : ' · 点「去学习页」进入播放页后即可开跑'));
++      }
++      render();
++    }
++
++    /* 自动测速：不管有没有开跑，25 秒采样一次；开跑后由 pollData 顺带采样 */
++    trackInterval(() => { autoRate().catch(() => {}); autoGuard(); }, 25000);
++    trackTimeout(() => { autoRate().catch(() => {}); }, 6000);
++    trackInterval(() => {
++      try { checkNav(); } catch (e) {}
++      if (ST.run) render();
++    }, 5000);
++
++    /* 单页应用内部换课不会重载 document：地址一变就重新认课，并清掉旧课的树 */
++    let lastBase = baseSig();
++    trackInterval(async () => {
++      const s2 = baseSig();
++      if (s2 === lastBase) return;
++      lastBase = s2;
++      try {
++        const r2 = await resolveCourse(true);
++        const changed = adoptCourse(r2);
++        if (changed) {
++          uiLog('warn', '路由变化 → 课程 ' + ST.cid + '，重新读取进度');
++          if (await loadAll(false)) { uiLog('ok', '已切到必修 ' + reqList().length + ' 节'); }
++          render();
++        }
++      } catch (e) {}
++    }, 2000);
++  }
++
++
++  W.__ucSt = () => ST;
++  W.__ucTimer = {
++    read: () => ({
++      run: ST.run, cur: ST.cur, here: curNodeId(), total: fmtD(ST.total), sec: ST.total,
++      quota: fmtD(quotaSec()), req: reqList().length, due: Math.round((ST.due - Date.now()) / 1000),
++      rate: rateX().toFixed(2), eta: fmtH(etaSec()), tpl: !!ST.tpl, key: ST.key,
++      nodes: Object.keys(ST.nodes).length,
++      nav: ST.nav ? ST.nav.id + '@' + ST.nav.tries : '', idle: IDLE.hits, sig: pageSig().n
++    }),
++    done: () => doneStats(),
++    planSet: () => { const p = planList(); return { doneOnly: !!CFG.doneOnly, n: p.length, ids: p.map(x => x.id) }; },
++    course: async (force) => {
++      const r = await resolveCourse(!!force);
++      return { cid: r.cid, key: r.key, tpl: r.tpl, keyCid: ST.keyCid, total: r.total, pageTotal: pageTotalSec(), url: LOC.href };
++    },
++    adopt: async () => adoptCourse(await resolveCourse(true)),
++    idle: () => dismissIdle(),
++    pulse: () => pulse(),
++    sig: () => pageSig(),
++    navInfo: () => ST.nav,
++    url: (id) => {
++      const n = ST.nodes[id || ST.cur];
++      const u = n ? nodeUrl(n) : '';
++      if (!u) return '';
++      const p = u.split('#');
++      return withNonce(p[0]) + '#' + p[1];
++    },
++    load: () => loadAll(true),
++    start: startRun,
++    stop: () => stopRun('手动停止'),
++    tick: onTick,
++    speed: speedCheck,
++    plan: () => sortedPlan().map(n => ({ id: n.id, name: n.name, dur: fmtD(n.dur), quota: fmtD(quotaSec()), gap: fmtD(gapOf(n)) })),
++    snapshot: snapshot,
++    toggleRun: toggleRun,
++    readProgress: readProgress,
++    openStudyPage: openStudyPage,
++    diagnose: diagnose,
++    setDoneOnly: setDoneOnly,
++    setNumber: setNumber,
++    setFlag: setFlag,
++    dispose: dispose
++  };
++
++
++  const api = {
++    version: TIMER_VERSION,
++    snapshot,
++    setOnChange,
++    toggleRun,
++    start: startRun,
++    stop: () => stopRun('手动停止'),
++    tickNow: () => onTick(),
++    readProgress,
++    openStudyPage,
++    speedCheck,
++    diagnose,
++    setDoneOnly,
++    setNumber,
++    setFlag,
++    load: () => loadAll(true),
++    boot,
++    dispose
++  };
++
++  const timerHostAllowed = () => {
++    try {
++      const h = String((W.location && W.location.hostname) || '');
++      return /(^|\.)(ucloud|uai|ucontent)\.unipus\.cn$/i.test(h);
++    } catch (e) { return false; }
++  };
++
++  if (timerHostAllowed()) {
++    if (D.readyState === 'loading') D.addEventListener('DOMContentLoaded', () => { void boot(); }, { once: true });
++    else void boot();
++  }
++
++  return api;
++}
++
+   // src/ui/workbench.ts
+   var PANEL_STORAGE_KEY = "unipus.panel.v1";
+   var PANEL_HOST_ID = "unipus-ai-helper-host";
+@@ -31257,7 +32949,8 @@
+   var TAB_LABELS = {
+     tasks: "任务",
+     logs: "日志",
+-    settings: "设置"
++    settings: "设置",
++    timer: "刷时长"
+   };
+   var PAGE_KIND_LABELS = {
+     sso: "登录页",
+@@ -31482,11 +33175,21 @@
+     _toast = null;
+     _tabButtons = /* @__PURE__ */ new Map();
+     _tabPanels = /* @__PURE__ */ new Map();
++    _timer = null;
++    _timerPanel = null;
++    _timerStartBtn = null;
++    _timerStats = null;
++    _timerActivity = null;
++    _timerList = null;
++    _timerListSig = "";
++    _timerTick = null;
++    _timerInputs = null;
+     constructor(options) {
+       this._runner = options.runner;
+       this._win = resolveWin3(options.win);
+       this._doc = resolveDoc2(options.doc, this._win);
+       this._storageKey = options.storageKey ?? PANEL_STORAGE_KEY;
++      this._timer = options.timer ?? null;
+       this._layout = this._loadLayout();
+       const win = this._win;
+       if (!win || !this._doc) return;
+@@ -31503,6 +33206,13 @@
+       this._setTab(this._layout.activeTab, false);
+       this._render(this._runner.snapshot());
+       this._unsubscribe = this._runner.subscribe((snapshot) => this._render(snapshot));
++      if (this._timer && typeof this._timer.setOnChange === "function") {
++        this._timer.setOnChange(() => this._refreshTimer());
++      }
++      this._timerTick = setInterval(() => {
++        if (!this._mounted || !this._timer) return;
++        if (this._layout.activeTab === "timer") this._renderTimer();
++      }, 1000);
+       win.addEventListener("resize", this._onResize);
+       this._clampPosition();
+     }
+@@ -31638,6 +33348,13 @@
+         clearTimeout(this._toastTimer);
+         this._toastTimer = null;
+       }
++      if (this._timerTick !== null) {
++        clearInterval(this._timerTick);
++        this._timerTick = null;
++      }
++      if (this._timer && typeof this._timer.setOnChange === "function") {
++        this._timer.setOnChange(null);
++      }
+       this._unsubscribe?.();
+       this._unsubscribe = null;
+       this._host?.remove();
+@@ -31912,7 +33629,7 @@
+       const body = this._el("div", "uph-body");
+       const tabs = this._el("nav", "uph-tabs");
+       tabs.setAttribute("role", "tablist");
+-      for (const tab of ["tasks", "logs", "settings"]) {
++      for (const tab of ["tasks", "timer", "settings", "logs"]) {
+         const button = this._el("button", "uph-tab");
+         button.type = "button";
+         button.dataset.tab = tab;
+@@ -31932,10 +33649,12 @@
+       const tasksPanel = this._buildTasksPanel();
+       const logsPanel = this._buildLogsPanel();
+       const settingsPanel = this._buildSettingsPanel();
++      const timerPanel = this._buildTimerPanel();
+       this._tabPanels.set("tasks", tasksPanel);
+-      this._tabPanels.set("logs", logsPanel);
++      this._tabPanels.set("timer", timerPanel);
+       this._tabPanels.set("settings", settingsPanel);
+-      body.append(tasksPanel, logsPanel, settingsPanel);
++      this._tabPanels.set("logs", logsPanel);
++      body.append(tasksPanel, timerPanel, settingsPanel, logsPanel);
+       return body;
+     }
+     _buildTasksPanel() {
+@@ -32124,6 +33843,235 @@
+       panel.appendChild(this._logView);
+       return panel;
+     }
++    _buildTimerPanel() {
++      const panel = this._el("div", "uph-tab-panel");
++      panel.dataset.panel = "timer";
++      panel.hidden = true;
++      this._timerPanel = panel;
++      const hero = this._el("div", "uph-hero-card");
++      const actions = this._el("div", "uph-actions");
++      this._timerStartBtn = this._button("开始轮转", "timer-start", "uph-btn is-primary is-hero");
++      actions.append(
++        this._timerStartBtn,
++        this._button("读取进度", "timer-read", "uph-btn"),
++        this._button("去学习页", "timer-open", "uph-btn"),
++        this._button("立即巡检", "timer-tick", "uph-btn"),
++        this._button("诊断", "timer-diag", "uph-btn")
++      );
++      hero.appendChild(actions);
++      const stats = this._el("div", "uph-stats");
++      this._timerStats = /* @__PURE__ */ new Map();
++      for (const [role, label] of [["total", "已学"], ["goal", "目标"], ["rate", "倍率"]]) {
++        const tile = this._el("div", "uph-stat");
++        tile.dataset.role = "timer-stat-" + role;
++        const value = this._el("span", "uph-stat-value", "—");
++        const name = this._el("span", "uph-stat-label", label);
++        tile.append(value, name);
++        this._timerStats.set(role, { tile, value });
++        stats.appendChild(tile);
++      }
++      hero.appendChild(stats);
++      panel.appendChild(hero);
++      this._timerActivity = this._createActivityBanner("timer-activity");
++      this._timerActivity.root.hidden = false;
++      panel.appendChild(this._timerActivity.root);
++      const filterCard = this._el("div", "uph-filter-card");
++      const numRow = this._el("div", "uph-filters");
++      const inputs = this._timerInputs = {};
++      const targetInput = this._el("input", "uph-input");
++      targetInput.type = "number";
++      targetInput.min = "1";
++      targetInput.max = "200";
++      targetInput.step = "0.5";
++      targetInput.placeholder = "目标时长（小时）";
++      targetInput.title = "目标必修时长（小时）";
++      targetInput.dataset.role = "timer-target-hours";
++      inputs["timer-target-hours"] = targetInput;
++      const stayInput = this._el("input", "uph-input");
++      stayInput.type = "number";
++      stayInput.min = "2";
++      stayInput.max = "120";
++      stayInput.step = "1";
++      stayInput.placeholder = "单节停留（分钟）";
++      stayInput.title = "单节最长停留（分钟）";
++      stayInput.dataset.role = "timer-stay-min";
++      inputs["timer-stay-min"] = stayInput;
++      numRow.append(targetInput, stayInput);
++      filterCard.appendChild(numRow);
++      const switches = this._el("div", "uph-quick-select");
++      for (const [role, label] of [
++        ["timer-doneonly", "只刷已完成"],
++        ["timer-autoresume", "刷新续跑"],
++        ["timer-autoplay", "满速保活"],
++        ["timer-stopgoal", "达标即停"]
++      ]) {
++        const check = this._el("label", "uph-check");
++        const input = this._el("input");
++        input.type = "checkbox";
++        input.dataset.role = role;
++        inputs[role] = input;
++        check.append(input, this._el("span", void 0, label));
++        switches.appendChild(check);
++      }
++      filterCard.appendChild(switches);
++      panel.appendChild(filterCard);
++      this._timerList = this._el("div", "uph-task-list is-grouped");
++      this._timerList.dataset.role = "timer-list";
++      panel.appendChild(this._timerList);
++      return panel;
++    }
++    _fmtClock(sec) {
++      const value = Math.max(0, Math.round(Number(sec) || 0));
++      const h = Math.floor(value / 3600);
++      const m = Math.floor(value % 3600 / 60);
++      const s = value % 60;
++      if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
++      return `${m}:${String(s).padStart(2, "0")}`;
++    }
++    _refreshTimer() {
++      if (!this._mounted || !this._timer) return;
++      this._renderTimer();
++    }
++    _renderTimer() {
++      if (!this._timer || !this._timerPanel) return;
++      if (this._layout.activeTab !== "timer") return;
++      let data = null;
++      try {
++        data = this._timer.snapshot();
++      } catch {
++        data = null;
++      }
++      if (!data) return;
++      if (this._timerStartBtn) {
++        this._timerStartBtn.textContent = data.run ? "停止刷时长" : "开始轮转";
++        this._timerStartBtn.className = "uph-btn is-hero " + (data.run ? "is-danger" : "is-primary");
++      }
++      if (this._timerStats) {
++        const set = (role, text) => {
++          const item = this._timerStats.get(role);
++          if (item) item.value.textContent = text;
++        };
++        set("total", data.total ? this._fmtClock(data.total) : "—");
++        set("goal", `${data.goalHours}h`);
++        set("rate", data.rate > 0 ? `${data.rate.toFixed(2)}x` : data.rateText);
++      }
++      if (this._timerActivity) {
++        this._timerActivity.root.hidden = false;
++        this._timerActivity.title.textContent = data.line;
++        this._timerActivity.title.title = data.line;
++        this._timerActivity.count.textContent = `${this._fmtClock(data.total)} / ${data.goalHours}h`;
++        this._timerActivity.count.hidden = false;
++        this._timerActivity.track.classList.remove("is-indeterminate");
++        const percent = data.goal > 0 ? Math.min(100, data.total / data.goal * 100) : 0;
++        this._timerActivity.bar.style.width = `${percent.toFixed(2)}%`;
++      }
++      const active = this._shadow && this._shadow.activeElement;
++      const inputs = this._timerInputs || {};
++      const setChecked = (role, value) => {
++        const input = inputs[role];
++        if (input && input.type === "checkbox" && input.checked !== Boolean(value)) {
++          input.checked = Boolean(value);
++        }
++      };
++      setChecked("timer-doneonly", data.cfg.doneOnly);
++      setChecked("timer-autoresume", data.cfg.autoResume);
++      setChecked("timer-autoplay", data.cfg.autoPlay);
++      setChecked("timer-stopgoal", data.cfg.stopAtGoal);
++      const setValue = (role, value) => {
++        const input = inputs[role];
++        if (!input || input === active) return;
++        if (input.value !== String(value)) input.value = String(value);
++      };
++      setValue("timer-target-hours", data.cfg.targetHours);
++      setValue("timer-stay-min", data.cfg.stayMin);
++      const sigParts = [
++        data.cfg.doneOnly ? "1" : "0",
++        data.cur || "",
++        String(data.cfg.targetHours),
++        String(data.planCount),
++        String(Math.round(data.quota))
++      ];
++      for (const group of data.groups) {
++        const arr = [];
++        for (const sec of group.secs) {
++          for (const node of sec.arr) {
++            arr.push(`${node.id}:${Math.round(node.dur)}:${node.done ? 1 : 0}:${node.isCur ? 1 : 0}`);
++          }
++        }
++        sigParts.push(`${group.id}:${group.done}:${Math.round(group.got / 10)}:${arr.join(",")}`);
++      }
++      const sig = sigParts.join("|");
++      if (sig === this._timerListSig) return;
++      this._timerListSig = sig;
++      const list = this._timerList;
++      if (!list) return;
++      list.textContent = "";
++      if (!data.groups.length) {
++        const empty = this._el("div", "uph-empty");
++        empty.append(
++          this._el("div", "uph-empty-title", "尚未读取课程进度"),
++          this._el(
++            "div",
++            "uph-empty-hint",
++            "点击「读取进度」拉取每节必修已学时长；读取后按单元 / 章节 / 节目展示，可勾选只刷已完成节目。"
++          )
++        );
++        list.appendChild(empty);
++        return;
++      }
++      for (const group of data.groups) {
++        const card = this._el("div", "uph-unit-group");
++        const header = this._el("div", "uph-unit-header");
++        const title = this._el(
++          "span",
++          "uph-unit-title",
++          `${group.cap || group.id}${group.name ? " · " + group.name : ""}`
++        );
++        const badge = this._el(
++          "span",
++          "uph-group-badge",
++          `${group.done}/${group.plan || 0} 满 · ${this._fmtClock(group.got)} / ${this._fmtClock(group.goal)}`
++        );
++        header.append(title, badge);
++        card.appendChild(header);
++        for (const sec of group.secs) {
++          for (const node of sec.arr) {
++            const row = this._el(
++              "div",
++              `uph-task${node.isCur ? " is-active" : ""}${node.skip ? " is-low-priority" : ""}`
++            );
++            row.style.cursor = "default";
++            row.title = `${node.id} · ${node.secName || ""}${node.name ? " / " + node.name : ""}`;
++            const main = this._el("div", "uph-task-main");
++            main.appendChild(this._el("div", "uph-task-title", node.name || node.id));
++            const metaRow = this._el("div", "uph-task-meta-row");
++            metaRow.appendChild(
++              this._el(
++                "span",
++                "uph-task-sub",
++                `${node.secName ? node.secName + " · " : ""}${node.id}${node.skip ? " · 未完成已跳过" : ""}`
++              )
++            );
++            main.appendChild(metaRow);
++            const side = this._el("div", "uph-task-side");
++            const statusClass = node.skip
++              ? "is-todo"
++              : node.gap <= 0
++                ? "is-done"
++                : node.dur > 0
++                  ? "is-doing"
++                  : "is-unknown";
++            const statusText = node.skip
++              ? "跳过"
++              : `${this._fmtClock(node.dur)} / ${this._fmtClock(node.quota)}`;
++            side.appendChild(this._el("span", `uph-task-status ${statusClass}`, statusText));
++            row.append(main, side);
++            card.appendChild(row);
++          }
++        }
++        list.appendChild(card);
++      }
++    }
+     _buildSettingsPanel() {
+       const panel = this._el("div", "uph-tab-panel");
+       panel.dataset.panel = "settings";
+@@ -32630,6 +34578,7 @@
+       this._renderActions(snapshot);
+       this._renderTasks(snapshot);
+       this._renderActivity(snapshot);
++      this._renderTimer();
+       this._renderLogs(snapshot);
+       if (!this._settingsPopulated) {
+         this._populateSettings(snapshot.config);
+@@ -33373,7 +35322,7 @@
+       const tabButton = target.closest("[data-tab]");
+       if (tabButton) {
+         const tab = tabButton.dataset.tab;
+-        if (tab === "tasks" || tab === "logs" || tab === "settings") {
++        if (tab === "tasks" || tab === "logs" || tab === "settings" || tab === "timer") {
+           this._autoSwitchedToLogs = false;
+           this._setTab(tab);
+         }
+@@ -33487,6 +35436,42 @@
+           }
+           break;
+         }
++        case "timer-start": {
++          const timer = this._timer;
++          if (!timer) break;
++          const started = timer.toggleRun();
++          if (started === false) this._toastMessage("无法开始刷时长，原因见日志", "error");
++          this.refresh();
++          break;
++        }
++        case "timer-read":
++          if (this._timer) {
++            void this._timer.readProgress().then((result) => {
++              if (result && result.ok === false && result.error) {
++                this._toastMessage(result.error, "error");
++              }
++              this.refresh();
++            });
++          }
++          break;
++        case "timer-open":
++          if (this._timer) {
++            void Promise.resolve(this._timer.openStudyPage()).then(() => {
++              this.refresh();
++            });
++          }
++          break;
++        case "timer-tick":
++          if (this._timer) {
++            void Promise.resolve(this._timer.tickNow()).then(() => {
++              this.refresh();
++            });
++          }
++          break;
++        case "timer-diag":
++          this._timer?.diagnose();
++          this.refresh();
++          break;
+         default:
+           break;
+       }
+@@ -33527,6 +35512,38 @@
+         this._runSync(() => this._runner.setExcludeUngraded(checked));
+         return;
+       }
++      if (
++        role === "timer-doneonly" ||
++        role === "timer-autoresume" ||
++        role === "timer-autoplay" ||
++        role === "timer-stopgoal"
++      ) {
++        if (event.type !== "change" || !this._timer) return;
++        const keyMap = {
++          "timer-doneonly": "doneOnly",
++          "timer-autoresume": "autoResume",
++          "timer-autoplay": "autoPlay",
++          "timer-stopgoal": "stopAtGoal"
++        };
++        const key = keyMap[role];
++        if (key === "doneOnly") {
++          this._timer.setDoneOnly(Boolean(target.checked));
++        } else {
++          this._timer.setFlag(key, Boolean(target.checked));
++        }
++        target.checked = Boolean(this._timer.snapshot().cfg[key]);
++        this._renderTimer();
++        return;
++      }
++      if (role === "timer-target-hours" || role === "timer-stay-min") {
++        if (event.type !== "change" || !this._timer) return;
++        const key = role === "timer-target-hours" ? "targetHours" : "stayMin";
++        const min = key === "targetHours" ? 1 : 2;
++        const max = key === "targetHours" ? 200 : 120;
++        target.value = String(this._timer.setNumber(key, target.value, min, max));
++        this._renderTimer();
++        return;
++      }
+       if (role === "model-list") {
+         this._applyModelSelection(target.value);
+         return;
+@@ -33567,6 +35584,7 @@
+       if (tab === "settings" && !this._settingsDirty && this._snapshot) {
+         this._populateSettings(this._snapshot.config);
+       }
++      if (tab === "timer") this._renderTimer();
+       if (persist) this._saveLayout();
+     }
+     async _runAsync(action) {
+@@ -33815,7 +35833,7 @@
+       }
+       const number = (value, fallbackValue) => typeof value === "number" && Number.isFinite(value) ? value : fallbackValue;
+       const tab = record?.activeTab;
+-      const activeTab = tab === "logs" || tab === "settings" || tab === "tasks" ? tab : "tasks";
++      const activeTab = tab === "logs" || tab === "settings" || tab === "tasks" || tab === "timer" ? tab : "tasks";
+       return {
+         x: number(record?.x, fallback.x),
+         y: number(record?.y, fallback.y),
+@@ -33965,7 +35983,7 @@
+   // src/index.ts
+   var VERSION = (() => {
+     try {
+-      return true ? "0.1.32-patched" : "0.1.32-patched";
++      return true ? "0.1.35-patched" : "0.1.35-patched";
+     } catch {
+       return "0.1.7";
+     }
+@@ -34030,7 +36048,8 @@
+       return;
+     }
+     const runner = new AppRunner({ win, doc, config, version: VERSION });
+-    const ui = new WorkbenchUI({ runner, win, doc });
++    const timer = createUnipusTimer({ win, doc, logger: runner.logger });
++    const ui = new WorkbenchUI({ runner, win, doc, timer });
+     ui.registerMenuCommands();
+     const routeWatcher = installRouteWatcher(win, runner);
+     if (!auth?.jwt) runner.setStatus("等待登录");
+@@ -34041,7 +36060,9 @@
+       mode: "top",
+       runner,
+       ui,
++      timer,
+       snapshot: () => runner.snapshot(),
++      timerSnapshot: () => timer?.snapshot?.() ?? null,
+       logs: () => runner.logger.entries
+     });
+     win.addEventListener(
+@@ -34049,6 +36070,7 @@
+       () => {
+         routeWatcher.dispose();
+         ui.destroy();
++        timer?.dispose();
+         runner.dispose();
+       },
+       { once: true }
